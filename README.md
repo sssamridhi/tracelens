@@ -3,12 +3,13 @@
 A small, production-style observability platform. Applications send events/logs
 to TraceLens; it stores them in PostgreSQL, exposes a searchable API and
 computes reliability metrics (error rate, latency percentiles, time series),
-with health probes, structured logs and a migration-managed schema.
-Prometheus/Grafana dashboards, tracing and alerting are on the
-[roadmap](docs/milestones.md).
+exports Prometheus metrics and ships a provisioned Grafana dashboard, with
+health probes, structured logs and a migration-managed schema. Tracing,
+alerting and anomaly detection are on the [roadmap](docs/milestones.md).
 
-**Status:** Milestones 1 (foundation & ingestion) and 2 (reliability metrics)
-are complete. Everything below exists and is covered by tests.
+**Status:** Milestones 1 (foundation & ingestion), 2 (reliability metrics) and
+3 (Prometheus & Grafana) are complete. Everything below exists and is covered
+by tests.
 
 ## What works today
 
@@ -27,6 +28,13 @@ are complete. Everything below exists and is covered by tests.
     (`1m`, `5m`, `15m`, `1h`, `1d`), aligned to the window start and gap-filled
   - `GET /api/v1/metrics/services`: per-service summary for a dashboard
     landing page, including services with no recent events
+- `GET /metrics`: Prometheus exposition of the API's own request metrics, ingest
+  outcomes, ingested-event counters by service/environment/status class/error,
+  an event-latency histogram and DB pool gauges (families listed in
+  [docs/architecture.md](docs/architecture.md#prometheus-metric-families))
+- Prometheus and Grafana in the Compose stack, with a provisioned datasource and
+  the `TraceLens overview` dashboard (ingest rate, error rate, latency p50/p95/p99,
+  API request rate and duration, batch outcomes, DB pool)
 - `GET /health` (liveness) and `GET /ready` (readiness, checks PostgreSQL)
 - JSON or console structured logs, one access line per request, `X-Request-ID`
   on every response, and a single JSON error envelope for all non-2xx responses
@@ -44,6 +52,16 @@ docker compose up --build
 The API runs migrations and listens on <http://localhost:8000>; interactive
 docs are at <http://localhost:8000/docs>. PostgreSQL is exposed on `5432` with
 the development credentials from `.env`.
+
+| Service | URL | Notes |
+|---|---|---|
+| API | <http://localhost:8000> | `/docs`, `/health`, `/ready`, `/metrics` |
+| Prometheus | <http://localhost:9090> | scrapes the API every 15 s (`docker/prometheus/prometheus.yml`) |
+| Grafana | <http://localhost:3000> | login from `.env` (`admin`/`admin` by default); dashboard *TraceLens › TraceLens overview* |
+
+Send a few events (see below), then open the Grafana dashboard: the panels
+are driven by `tracelens_events_ingested_total` and
+`tracelens_event_latency_seconds`, so they fill as soon as data arrives.
 
 ## Quick start without Docker
 
@@ -105,6 +123,7 @@ All settings are environment variables prefixed with `TRACELENS_` (a local
 | `TRACELENS_MAX_TIMESERIES_POINTS` | `1000` | Largest number of buckets a `timeseries` call may return |
 | `TRACELENS_DB_POOL_SIZE` / `_DB_MAX_OVERFLOW` | `5` / `10` | Connection pool |
 | `TRACELENS_DB_ECHO` | `false` | Log SQL statements |
+| `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | `admin` / `admin` | Compose-only: Grafana login |
 
 ## Testing
 
@@ -142,14 +161,15 @@ the models produce no autogenerate diff, so schema drift fails CI.
 ## Project layout
 
 ```
-src/tracelens/   api/ (HTTP)  services/ (use-cases)  repositories/ (SQL)  db/ (models)  schemas/  core/
+src/tracelens/   api/ (HTTP)  services/ (use-cases)  repositories/ (SQL)  db/ (models)  schemas/  core/  observability/
 alembic/         migration environment and versions
+docker/          Prometheus config, Grafana provisioning and dashboards
 tests/           unit/ (no DB)  integration/ (PostgreSQL)  conftest.py
 docs/            architecture.md  milestones.md
 ```
 
 ## Roadmap
 
-See [docs/milestones.md](docs/milestones.md): Prometheus & Grafana →
-OpenTelemetry → alert rules & incidents → anomaly detection → live streaming &
-retention → hardening & deployment.
+See [docs/milestones.md](docs/milestones.md): OpenTelemetry → alert rules &
+incidents → anomaly detection → live streaming & retention → hardening &
+deployment.

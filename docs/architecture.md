@@ -19,8 +19,14 @@ milestones) derives reliability metrics, dashboards and alerts from them.
                                   │      PostgreSQL      │  services, events
                                   └──────────────────────┘
 
- Planned (see milestones.md):  /metrics ─▶ Prometheus ─▶ Grafana
-                               OpenTelemetry traces, alert engine, WebSocket tail
+                                  GET /metrics (Prometheus exposition)
+                                             │ scrape every 15s
+                                             ▼
+                                  ┌──────────────────────┐     ┌──────────────────────┐
+                                  │      Prometheus      │ ──▶ │       Grafana        │  provisioned
+                                  └──────────────────────┘     └──────────────────────┘  dashboard
+
+ Planned (see milestones.md):  OpenTelemetry traces, alert engine, WebSocket tail
 ```
 
 ## Layering inside the API service
@@ -75,6 +81,9 @@ the response, and present even on 500s.
 | Metrics maths | Computed in PostgreSQL (`count … FILTER`, `percentile_cont`, `date_bin`) | One round-trip per metric, exact percentiles, no in-process aggregation over raw rows. |
 | Error definition | `status_code >= 500 OR level IN (ERROR, CRITICAL)` in `repositories/metrics.py` | One definition shared by every metric; 4xx are client faults, not service failures. |
 | Metric windows | Half-open, `to` defaults to now, `from` to `to - default window`; time-series buckets aligned to `from` | Same semantics as search; charts get stable, gap-filled bucket edges. |
+| Prometheus registry | One private `CollectorRegistry` per app instance, rendered by `GET /metrics` | Several apps can live in one process (tests); no global state. Single-process uvicorn only; multi-process mode is not wired. |
+| HTTP `route` label | Request path matched against the app's own OpenAPI route templates | Bounded cardinality (`/api/v1/events/{event_id}`, never raw ids) without depending on FastAPI routing internals. |
+| Grafana dashboard | Committed JSON, provisioned read-only; a test checks every PromQL query against the registry | The dashboard cannot silently drift from the instrumentation. |
 
 ## Database schema
 
@@ -118,12 +127,30 @@ summary groups a single range scan by `service_id`. No new index was added;
 a `(service_id, route, timestamp)` index is the first candidate if route-level
 dashboards become hot.
 
-## API surface (Milestones 1-2)
+## Prometheus metric families
+
+| Family | Type | Labels | Meaning |
+|---|---|---|---|
+| `tracelens_info` | info | `version` | build information |
+| `tracelens_http_requests_total` | counter | `method`, `route`, `status` | requests handled by the TraceLens API |
+| `tracelens_http_request_duration_seconds` | histogram | `method`, `route` | request latency |
+| `tracelens_http_requests_in_progress` | gauge | | in-flight requests (the scrape counts itself) |
+| `tracelens_ingest_batches_total` | counter | `outcome` | `accepted`, `rejected_unknown_service`, `rejected_too_large` |
+| `tracelens_events_ingested_total` | counter | `service`, `environment`, `status_class`, `error` | events accepted by the ingest API; `error` uses the metrics-API definition |
+| `tracelens_event_latency_seconds` | histogram | `service`, `environment` | reported `latency_ms` of ingested events |
+| `tracelens_db_pool_connections` | gauge | `state` | SQLAlchemy pool `size`, `checked_in`, `checked_out`, `overflow` |
+
+Prometheus scrapes `api:8000/metrics` every 15 s (`docker/prometheus/prometheus.yml`).
+Grafana is provisioned with that datasource and the `TraceLens overview`
+dashboard (`docker/grafana/`).
+
+## API surface (Milestones 1-3)
 
 | Method | Path | Purpose | Success |
 |---|---|---|---|
 | GET | `/health` | Liveness; no dependencies touched | 200 |
 | GET | `/ready` | Readiness; runs `SELECT 1` | 200 / 503 |
+| GET | `/metrics` | Prometheus text exposition | 200 |
 | POST | `/api/v1/services` | Register a service | 201 |
 | GET | `/api/v1/services` | List services | 200 |
 | GET | `/api/v1/services/{name}` | Get one service | 200 / 404 |
@@ -150,11 +177,13 @@ at `/docs`.
 src/tracelens/
   app.py            create_app() factory        main.py   ASGI entry point
   core/             config.py  logging.py  exceptions.py
-  api/              deps.py  errors.py  middleware.py  health.py  v1/{router,services,events,metrics}.py
+  api/              deps.py  errors.py  middleware.py  health.py  prometheus.py  v1/{router,services,events,metrics}.py
+  observability/    metrics.py (registry, collectors)  routes.py (route templates)
   schemas/          common.py  pagination.py  services.py  events.py  metrics.py  health.py
   services/         registry.py  ingestion.py  queries.py  metrics.py
   repositories/     services.py  events.py  metrics.py
   db/               base.py  session.py  models/{service,event}.py
 alembic/            env.py + versions/          tests/   unit/  integration/  conftest.py
+docker/             prometheus/prometheus.yml  grafana/provisioning/  grafana/dashboards/
 docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/
 ```

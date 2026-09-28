@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, status
 
-from tracelens.api.deps import DbDep, SettingsDep
+from tracelens.api.deps import DbDep, MetricsDep, SettingsDep
 from tracelens.schemas.common import ErrorResponse
 from tracelens.schemas.events import (
     EventBatchAccepted,
@@ -34,9 +34,11 @@ router = APIRouter(prefix="/events", tags=["events"])
         },
     },
 )
-def ingest_events(batch: EventBatchIn, db: DbDep, settings: SettingsDep) -> EventBatchAccepted:
+def ingest_events(
+    batch: EventBatchIn, db: DbDep, settings: SettingsDep, metrics: MetricsDep
+) -> EventBatchAccepted:
     """Store 1..N events atomically. Every ``service`` must already be registered."""
-    ids = IngestionService(db, settings).ingest(batch)
+    ids = IngestionService(db, settings, metrics).ingest(batch)
     return EventBatchAccepted(accepted=len(ids), ids=ids)
 
 

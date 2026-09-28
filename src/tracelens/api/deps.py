@@ -9,6 +9,7 @@ from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
 from tracelens.core.config import Settings
+from tracelens.observability.metrics import Metrics
 
 
 def get_settings_dep(request: Request) -> Settings:
@@ -25,5 +26,11 @@ def get_db(request: Request) -> Iterator[Session]:
         session.close()
 
 
+def get_metrics(request: Request) -> Metrics:
+    metrics: Metrics = request.app.state.metrics
+    return metrics
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings_dep)]
 DbDep = Annotated[Session, Depends(get_db)]
+MetricsDep = Annotated[Metrics, Depends(get_metrics)]

@@ -1,0 +1,13 @@
+# Grafana dashboard provisioning: loads every JSON file mounted from docker/grafana/dashboards.
+apiVersion: 1
+
+providers:
+  - name: tracelens
+    folder: TraceLens
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

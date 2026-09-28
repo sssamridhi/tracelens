@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from tracelens.core.config import Settings
 from tracelens.core.exceptions import UnprocessableError
 from tracelens.db.models import Event
+from tracelens.observability.metrics import IngestOutcome, Metrics
 from tracelens.repositories.events import EventRepository
 from tracelens.repositories.services import ServiceRepository
 from tracelens.schemas.events import EventBatchIn
@@ -18,9 +19,10 @@ log = logging.getLogger(__name__)
 
 
 class IngestionService:
-    def __init__(self, session: Session, settings: Settings) -> None:
+    def __init__(self, session: Session, settings: Settings, metrics: Metrics) -> None:
         self._session = session
         self._settings = settings
+        self._metrics = metrics
         self._services = ServiceRepository(session)
         self._events = EventRepository(session)
 
@@ -29,6 +31,7 @@ class IngestionService:
         received = len(batch.events)
         max_size = self._settings.max_batch_size
         if received > max_size:
+            self._metrics.record_batch(IngestOutcome.rejected_too_large)
             raise UnprocessableError(
                 f"Batch of {received} events exceeds the maximum of {max_size}",
                 details={"max_batch_size": max_size, "received": received},
@@ -38,6 +41,7 @@ class IngestionService:
         known = self._services.get_by_names(names)
         unknown = sorted(names - known.keys())
         if unknown:
+            self._metrics.record_batch(IngestOutcome.rejected_unknown_service)
             raise UnprocessableError(
                 "Batch references unregistered service(s); register them first "
                 "via POST /api/v1/services",
@@ -63,5 +67,14 @@ class IngestionService:
         self._events.add_all(rows)
         self._session.commit()
 
+        self._metrics.record_batch(IngestOutcome.accepted)
+        for event in batch.events:
+            self._metrics.record_event(
+                service=event.service,
+                environment=event.environment,
+                status_code=event.status_code,
+                level=event.level.value,
+                latency_ms=event.latency_ms,
+            )
         log.info("events ingested", extra={"count": len(rows), "services": sorted(names)})
         return [row.id for row in rows]

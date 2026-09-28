@@ -32,15 +32,20 @@ reversible and in sync with the models; `docker compose up` serves `/docs`.
 Acceptance: integration tests assert exact `percentile_cont` values,
 bucket alignment/gap filling and filter behaviour on a real PostgreSQL.
 
-## M3 — Prometheus & Grafana 🔜
+## M3 — Prometheus & Grafana ✅
 
-* `/metrics` (prometheus_client): TraceLens' own HTTP request count/latency
-  histograms, ingestion counters, DB pool gauges, plus ingested-event counters
-  and latency histograms labelled by service/environment/status class.
-* Prometheus + Grafana services in Compose, provisioned datasource and a
-  committed dashboard JSON (request rate, error rate, latency percentiles).
+* `GET /metrics` (prometheus_client, private registry per app): HTTP request
+  count/duration/in-progress labelled by route template, ingest batch outcomes,
+  ingested-event counters by service/environment/status class/error, an
+  event-latency histogram and live DB pool gauges.
+* Prometheus (`v3.15.0`) and Grafana (`13.2.2`) in Compose with a provisioned
+  datasource and the committed `TraceLens overview` dashboard (ingest rate,
+  error rate, latency percentiles, API request rate/duration, batches, pool).
+* Tests: exposition and label behaviour without a DB, counters after real
+  ingests, the Prometheus `error` label agreeing with the SQL error definition,
+  and every dashboard query validated against the registry.
 
-## M4 — OpenTelemetry ⬜
+## M4 — OpenTelemetry 🔜
 
 * Instrument FastAPI, SQLAlchemy and psycopg with the OTel SDK; OTLP exporter
   behind `TRACELENS_OTEL_*` settings (off by default).

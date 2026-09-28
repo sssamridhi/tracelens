@@ -1,0 +1,170 @@
+"""Prometheus instrumentation.
+
+A ``Metrics`` object owns a private ``CollectorRegistry`` so several app
+instances (for example in tests) can coexist in one process. ``create_app``
+builds one, stores it on ``app.state.metrics`` and ``GET /metrics`` renders it.
+
+Families (all prefixed ``tracelens_``):
+
+* ``info{version}``                                            build information
+* ``http_requests_total{method,route,status}``                 requests handled by this API
+* ``http_request_duration_seconds{method,route}``              request latency histogram
+* ``http_requests_in_progress``                                gauge, includes the scrape itself
+* ``ingest_batches_total{outcome}``                            accepted / rejected batches
+* ``events_ingested_total{service,environment,status_class,error}``
+* ``event_latency_seconds{service,environment}``               histogram of ingested latency_ms
+* ``db_pool_connections{state}``                               live SQLAlchemy pool state
+
+``route`` is always a route template such as ``/api/v1/events/{event_id}``,
+never the raw path, so label cardinality stays bounded. The ``error`` label
+uses the same definition as ``repositories.metrics.IS_ERROR``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from enum import Enum
+
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    Info,
+    generate_latest,
+)
+from prometheus_client.core import GaugeMetricFamily
+from prometheus_client.registry import Collector
+from sqlalchemy import Engine
+from sqlalchemy.pool import QueuePool
+
+HTTP_DURATION_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+EVENT_LATENCY_BUCKETS = (
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+)  # fmt: skip
+ERROR_LEVELS = frozenset({"ERROR", "CRITICAL"})
+EXPOSITION_CONTENT_TYPE = CONTENT_TYPE_LATEST
+
+
+class IngestOutcome(str, Enum):
+    accepted = "accepted"
+    rejected_unknown_service = "rejected_unknown_service"
+    rejected_too_large = "rejected_too_large"
+
+
+def is_error(status_code: int | None, level: str) -> bool:
+    """Python twin of ``repositories.metrics.IS_ERROR``; an integration test keeps them in sync."""
+    return (status_code is not None and status_code >= 500) or level in ERROR_LEVELS
+
+
+def status_class(status_code: int | None) -> str:
+    return "none" if status_code is None else f"{status_code // 100}xx"
+
+
+class DbPoolCollector(Collector):
+    """Reads the engine's pool on every scrape instead of sampling on a timer."""
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    def collect(self) -> Iterator[GaugeMetricFamily]:
+        family = GaugeMetricFamily(
+            "tracelens_db_pool_connections",
+            "SQLAlchemy connection pool state. overflow is connections beyond pool_size "
+            "(negative while the pool has not yet filled).",
+            labels=["state"],
+        )
+        pool = self._engine.pool
+        if isinstance(pool, QueuePool):
+            family.add_metric(["size"], pool.size())
+            family.add_metric(["checked_in"], pool.checkedin())
+            family.add_metric(["checked_out"], pool.checkedout())
+            family.add_metric(["overflow"], pool.overflow())
+        yield family
+
+
+class Metrics:
+    def __init__(self, *, version: str, registry: CollectorRegistry | None = None) -> None:
+        self.registry = registry if registry is not None else CollectorRegistry()
+        reg = self.registry
+
+        self.info = Info("tracelens", "TraceLens build information", registry=reg)
+        self.info.info({"version": version})
+
+        self.http_requests = Counter(
+            "tracelens_http_requests",
+            "HTTP requests handled by the TraceLens API",
+            ["method", "route", "status"],
+            registry=reg,
+        )
+        self.http_duration = Histogram(
+            "tracelens_http_request_duration_seconds",
+            "HTTP request duration in seconds",
+            ["method", "route"],
+            buckets=HTTP_DURATION_BUCKETS,
+            registry=reg,
+        )
+        self.http_in_progress = Gauge(
+            "tracelens_http_requests_in_progress",
+            "HTTP requests currently being handled (the scrape counts itself)",
+            registry=reg,
+        )
+
+        self.ingest_batches = Counter(
+            "tracelens_ingest_batches", "Ingest batches by outcome", ["outcome"], registry=reg
+        )
+        for outcome in IngestOutcome:  # expose every outcome from zero so rate() works
+            self.ingest_batches.labels(outcome=outcome.value)
+
+        self.events_ingested = Counter(
+            "tracelens_events_ingested",
+            "Events accepted by the ingest API. error follows the same definition as the "
+            "metrics API: status_code >= 500 or level ERROR/CRITICAL.",
+            ["service", "environment", "status_class", "error"],
+            registry=reg,
+        )
+        self.event_latency = Histogram(
+            "tracelens_event_latency_seconds",
+            "Reported latency_ms of ingested events, in seconds",
+            ["service", "environment"],
+            buckets=EVENT_LATENCY_BUCKETS,
+            registry=reg,
+        )
+
+    def attach_engine(self, engine: Engine) -> None:
+        self.registry.register(DbPoolCollector(engine))
+
+    def observe_http(self, *, method: str, route: str, status: int, seconds: float) -> None:
+        self.http_requests.labels(method=method, route=route, status=str(status)).inc()
+        self.http_duration.labels(method=method, route=route).observe(seconds)
+
+    def record_batch(self, outcome: IngestOutcome) -> None:
+        self.ingest_batches.labels(outcome=outcome.value).inc()
+
+    def record_event(
+        self,
+        *,
+        service: str,
+        environment: str,
+        status_code: int | None,
+        level: str,
+        latency_ms: float | None,
+    ) -> None:
+        self.events_ingested.labels(
+            service=service,
+            environment=environment,
+            status_class=status_class(status_code),
+            error="true" if is_error(status_code, level) else "false",
+        ).inc()
+        if latency_ms is not None:
+            self.event_latency.labels(service=service, environment=environment).observe(
+                latency_ms / 1000.0
+            )
+
+    def render(self) -> bytes:
+        return generate_latest(self.registry)
+
+    def family_names(self) -> set[str]:
+        """Base names of every family in the registry (used to validate dashboards)."""
+        return {family.name for family in self.registry.collect()}
