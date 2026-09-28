@@ -1,0 +1,140 @@
+# TraceLens architecture
+
+TraceLens is a small observability platform: applications ship events/logs to it,
+it persists them in PostgreSQL, exposes a searchable API, and (in later
+milestones) derives reliability metrics, dashboards and alerts from them.
+
+## System overview
+
+```
+ producers                     TraceLens                            operators
+ ─────────                     ─────────                            ─────────
+ app A ─┐   POST /api/v1/events   ┌──────────────────────┐
+ app B ─┼──────────────────────▶  │  FastAPI API service │ ◀── GET /api/v1/events ── engineer / UI
+ app C ─┘                         │  (uvicorn)           │ ◀── GET /health, /ready ── orchestrator
+                                  └──────────┬───────────┘
+                                             │ SQLAlchemy (psycopg 3)
+                                             ▼
+                                  ┌──────────────────────┐
+                                  │      PostgreSQL      │  services, events
+                                  └──────────────────────┘
+
+ Planned (see milestones.md):  /metrics ─▶ Prometheus ─▶ Grafana
+                               OpenTelemetry traces, alert engine, WebSocket tail
+```
+
+## Layering inside the API service
+
+```
+ api/            HTTP only: routers, dependencies, error envelope, middleware
+   │  calls
+ services/       use-cases: registration, ingestion, timeline queries
+   │  calls
+ repositories/   SQLAlchemy queries; no business rules
+   │  uses
+ db/             engine/session factory, declarative base, ORM models
+ ─────────────────────────────────────────────────────────────────────
+ schemas/        Pydantic request/response models (shared by api + services)
+ core/           cross-cutting: settings, logging, exception types
+```
+
+Rules: a layer only imports from the layer directly below it (plus `schemas`
+and `core`). Routers never touch the session directly; repositories never raise
+HTTP-specific errors; services raise `core.exceptions.AppError` subclasses that
+`api/errors.py` renders.
+
+## Request flows
+
+**Ingest** — `POST /api/v1/events` → body validated (`EventBatchIn`) →
+`IngestionService.ingest` checks batch size, resolves every `service` name to a
+registered row in one query, rejects the whole batch with 422 if any is
+unknown, inserts all rows and commits once → `201 {accepted, ids}`.
+
+**Query** — `GET /api/v1/events?…` → query model validated (`EventQueryParams`)
+→ `EventQueryService.search` decodes the cursor, builds an `EventSearch`
+criteria object → repository issues one `SELECT … JOIN services … ORDER BY
+timestamp DESC, id DESC LIMIT n+1` → page plus `next_cursor`.
+
+Every request gets an `X-Request-ID` (incoming value honoured if well-formed)
+that is bound to a context variable, included in every log line, echoed in
+the response, and present even on 500s.
+
+## Key decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| DB access style | Synchronous SQLAlchemy 2.0 + psycopg 3, endpoints run in FastAPI's thread pool | Simpler transactions and tests; adequate throughput for this scale. Can move to async later without changing the API surface. |
+| Service registration | Explicit (`POST /services`) — ingest rejects unknown names | Prevents typo'd service names from silently creating junk series. Auto-registration can be added as an opt-in flag. |
+| Batch semantics | Atomic: all-or-nothing per request | Producers can retry a whole batch safely; no partial-write ambiguity. |
+| Pagination | Keyset on `(timestamp DESC, id DESC)` with an opaque cursor | O(page) at any depth and stable while new events arrive; OFFSET degrades on large event tables. |
+| Time handling | Producers must send an offset; everything is stored/returned in UTC | Avoids ambiguous local times across services. `from` is inclusive, `to` exclusive. |
+| Schema changes | Alembic only; tests assert models and migrations are in sync and that `downgrade` works | Migrations are the source of truth for production schemas. |
+| Errors | One JSON envelope `{"error": {code, message, details}}` for every non-2xx | Clients handle one shape; validation errors never echo input back. |
+| Configuration | `pydantic-settings`, `TRACELENS_*` env vars, `database_url` required | No credentials in code; twelve-factor style. |
+| Logging | stdlib `logging` with JSON or console formatter, request-id aware | No extra dependency; JSON lines feed any log shipper. |
+
+## Database schema
+
+```
+services
+  id            uuid          PK
+  name          varchar(100)  UNIQUE, NOT NULL     ^[a-z0-9][a-z0-9._-]{0,99}$
+  description   text          NULL
+  created_at    timestamptz   NOT NULL DEFAULT now()
+  updated_at    timestamptz   NOT NULL DEFAULT now()
+
+events
+  id              uuid          PK (server generated)
+  timestamp       timestamptz   NOT NULL   producer's event time, UTC
+  received_at     timestamptz   NOT NULL DEFAULT now()
+  service_id      uuid          NOT NULL FK → services.id ON DELETE RESTRICT
+  environment     varchar(50)   NOT NULL
+  route           varchar(255)  NULL
+  method          varchar(10)   NULL
+  status_code     smallint      NULL   CHECK 100..599
+  latency_ms      double        NULL   CHECK >= 0
+  level           varchar(10)   NOT NULL CHECK IN (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+  message         text          NOT NULL
+  correlation_id  varchar(128)  NULL
+
+indexes
+  ix_events_service_id_timestamp (service_id, timestamp)   -- "service X, newest first"
+  ix_events_timestamp            (timestamp)               -- global timeline
+  ix_events_correlation_id       (correlation_id) WHERE correlation_id IS NOT NULL
+```
+
+Constraint and index names follow the convention in `db/base.py` so Alembic
+can always generate reversible migrations. Retention/partitioning of `events`
+is deferred to the retention milestone.
+
+## API surface (Milestone 1)
+
+| Method | Path | Purpose | Success |
+|---|---|---|---|
+| GET | `/health` | Liveness; no dependencies touched | 200 |
+| GET | `/ready` | Readiness; runs `SELECT 1` | 200 / 503 |
+| POST | `/api/v1/services` | Register a service | 201 |
+| GET | `/api/v1/services` | List services | 200 |
+| GET | `/api/v1/services/{name}` | Get one service | 200 / 404 |
+| POST | `/api/v1/events` | Ingest 1..N events atomically | 201 |
+| GET | `/api/v1/events` | Search with filters + cursor pagination | 200 |
+| GET | `/api/v1/events/{id}` | Get one event | 200 / 404 |
+
+Filters on `GET /api/v1/events`: `service`, `environment`, `level`,
+`status_code`, `status_class` (`1xx`..`5xx`), `route`, `method`,
+`correlation_id`, `from`, `to`, `limit`, `cursor`. Interactive docs at `/docs`.
+
+## Repository layout
+
+```
+src/tracelens/
+  app.py            create_app() factory        main.py   ASGI entry point
+  core/             config.py  logging.py  exceptions.py
+  api/              deps.py  errors.py  middleware.py  health.py  v1/{router,services,events}.py
+  schemas/          common.py  pagination.py  services.py  events.py  health.py
+  services/         registry.py  ingestion.py  queries.py
+  repositories/     services.py  events.py
+  db/               base.py  session.py  models/{service,event}.py
+alembic/            env.py + versions/          tests/   unit/  integration/  conftest.py
+docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/
+```

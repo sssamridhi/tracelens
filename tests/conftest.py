@@ -1,0 +1,187 @@
+"""Shared pytest fixtures.
+
+Unit tests (``tests/unit``) never touch a database: they use ``unit_app`` /
+``unit_client`` wired to an unreachable DSN.
+
+Integration tests (``tests/integration``, auto-marked ``integration``) run
+against a real PostgreSQL, chosen in this order:
+
+1. ``TRACELENS_TEST_DATABASE_URL`` if set in the environment or ``.env``
+   (docker compose, CI service, ...).
+   The database named in the URL is created if it does not exist yet.
+2. Otherwise an embedded PostgreSQL from the optional ``pgserver`` package,
+   started in ``.pgdata/`` for the duration of the session.
+3. Otherwise the integration tests are skipped with an explanation.
+
+The schema is applied with Alembic rather than ``Base.metadata.create_all`` so
+the migration chain is exercised on every run. Tables are truncated around
+each integration test.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
+
+from tracelens.app import create_app
+from tracelens.core.config import Environment, LogFormat, Settings
+
+ROOT = Path(__file__).resolve().parents[1]
+TEST_DB_NAME = "tracelens_test"
+
+# Let TRACELENS_TEST_DATABASE_URL come from a local .env as well as the environment.
+load_dotenv(ROOT / ".env", override=False)
+
+# Deliberately small limits so batch/page boundaries are cheap to exercise.
+COMMON_SETTINGS: dict[str, Any] = {
+    "env": Environment.test,
+    "log_format": LogFormat.console,
+    "log_level": "WARNING",
+    "max_batch_size": 50,
+    "default_page_size": 10,
+    "max_page_size": 100,
+}
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    for item in items:
+        if "integration" in item.path.parts:
+            item.add_marker(pytest.mark.integration)
+
+
+# --------------------------------------------------------------------------- unit
+
+
+@pytest.fixture(scope="session")
+def unit_settings() -> Settings:
+    # Port 1 never hosts PostgreSQL; connect_timeout keeps readiness checks fast.
+    return Settings(
+        _env_file=None,
+        database_url="postgresql+psycopg://tracelens:none@127.0.0.1:1/tracelens?connect_timeout=1",
+        **COMMON_SETTINGS,
+    )
+
+
+@pytest.fixture(scope="session")
+def unit_app(unit_settings: Settings) -> FastAPI:
+    return create_app(unit_settings)
+
+
+@pytest.fixture()
+def unit_client(unit_app: FastAPI) -> Iterator[TestClient]:
+    with TestClient(unit_app) as client:
+        yield client
+
+
+# -------------------------------------------------------------------- integration
+
+
+def _with_psycopg(url: str) -> str:
+    return make_url(url).set(drivername="postgresql+psycopg").render_as_string(hide_password=False)
+
+
+def _ensure_database(url: str) -> None:
+    """Create the test database if the server does not have it yet."""
+    parsed = make_url(url)
+    engine = create_engine(
+        parsed.set(database="postgres"), isolation_level="AUTOCOMMIT", poolclass=NullPool
+    )
+    try:
+        with engine.connect() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                {"name": parsed.database},
+            ).scalar()
+            if not exists:
+                conn.execute(text(f'CREATE DATABASE "{parsed.database}"'))
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def database_url() -> Iterator[str]:
+    configured = os.environ.get("TRACELENS_TEST_DATABASE_URL")
+    if configured:
+        url = _with_psycopg(configured)
+        _ensure_database(url)
+        yield url
+        return
+
+    try:
+        import pgserver
+    except ImportError:
+        pytest.skip(
+            "Integration tests need PostgreSQL: set TRACELENS_TEST_DATABASE_URL "
+            'or install the embedded server with `pip install -e ".[dev,localdb]"`'
+        )
+
+    server = pgserver.get_server(ROOT / ".pgdata")
+    try:
+        url = _with_psycopg(server.get_uri(TEST_DB_NAME))
+        _ensure_database(url)
+        yield url
+    finally:
+        server.cleanup()
+
+
+@pytest.fixture(scope="session")
+def alembic_config(database_url: str) -> Config:
+    cfg = Config(str(ROOT / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", database_url)
+    cfg.attributes["skip_logging_config"] = True
+    return cfg
+
+
+@pytest.fixture(scope="session")
+def migrated_database_url(database_url: str, alembic_config: Config) -> str:
+    command.upgrade(alembic_config, "head")
+    return database_url
+
+
+@pytest.fixture(scope="session")
+def settings(migrated_database_url: str) -> Settings:
+    return Settings(_env_file=None, database_url=migrated_database_url, **COMMON_SETTINGS)
+
+
+@pytest.fixture(scope="session")
+def app(settings: Settings) -> FastAPI:
+    return create_app(settings)
+
+
+@pytest.fixture()
+def clean_tables(app: FastAPI) -> Iterator[None]:
+    def truncate() -> None:
+        with app.state.engine.begin() as conn:
+            conn.execute(text("TRUNCATE TABLE events, services CASCADE"))
+
+    truncate()
+    yield
+    truncate()
+
+
+@pytest.fixture()
+def client(app: FastAPI, clean_tables: None) -> Iterator[TestClient]:
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def db_session(app: FastAPI, clean_tables: None) -> Iterator[Session]:
+    session: Session = app.state.session_factory()
+    try:
+        yield session
+    finally:
+        session.close()

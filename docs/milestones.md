@@ -1,0 +1,71 @@
+# Milestone plan
+
+Each milestone ships working, tested code; nothing is documented before it
+exists. Status legend: ✅ done · 🔜 next · ⬜ planned.
+
+## M1 — Foundation & ingestion ✅
+
+Project skeleton, environment-based configuration, structured logging with
+request ids, error envelope, PostgreSQL schema with Alembic migrations,
+service registration, atomic batch ingestion, timeline search with filters and
+keyset pagination, `/health` + `/ready`, Docker Compose (API + PostgreSQL),
+unit + integration tests, GitHub Actions CI (lint, type-check, tests on
+Python 3.10/3.12 against a PostgreSQL service, Docker build).
+
+Acceptance: `pytest` green against a real PostgreSQL; migrations are
+reversible and in sync with the models; `docker compose up` serves `/docs`.
+
+## M2 — Reliability metrics 🔜
+
+* `GET /api/v1/metrics/error-rate` — total, errors (5xx or level ≥ ERROR),
+  ratio; filter by service/environment/route/time window.
+* `GET /api/v1/metrics/latency` — count, avg, p50/p95/p99, max using
+  `percentile_cont`; same filters.
+* `GET /api/v1/metrics/timeseries` — both metrics bucketed by `date_trunc`
+  (1m/5m/1h) for charting.
+* Per-service summary endpoint for a dashboard landing page.
+* Index review for the aggregate query shapes.
+
+## M3 — Prometheus & Grafana ⬜
+
+* `/metrics` (prometheus_client): TraceLens' own HTTP request count/latency
+  histograms, ingestion counters, DB pool gauges, plus ingested-event counters
+  and latency histograms labelled by service/environment/status class.
+* Prometheus + Grafana services in Compose, provisioned datasource and a
+  committed dashboard JSON (request rate, error rate, latency percentiles).
+
+## M4 — OpenTelemetry ⬜
+
+* Instrument FastAPI, SQLAlchemy and psycopg with the OTel SDK; OTLP exporter
+  behind `TRACELENS_OTEL_*` settings (off by default).
+* Accept W3C `traceparent` on ingest; store `trace_id`/`span_id` alongside
+  `correlation_id`; correlation-id middleware propagates ids into logs.
+* Optional OpenTelemetry Collector service in Compose.
+
+## M5 — Alert rules & incidents ⬜
+
+* `alert_rules` table + CRUD API: metric (error-rate / p95 latency), scope
+  (service/env/route), threshold, window, `for` duration.
+* Evaluation loop (background task, later a separate worker) writing
+  `alert_instances` with firing/resolved transitions.
+* Incident timeline endpoint: alerts and notable events for a service/window.
+* Webhook notification channel with retries; notification log.
+
+## M6 — Anomaly detection ⬜
+
+* Baseline per service/route from rolling windows (mean/stddev, EWMA);
+  flag latency and error-rate spikes as `anomalies` with a score.
+* Surface anomalies on the incident timeline and as an alert source.
+
+## M7 — Live streaming & retention ⬜
+
+* WebSocket `/api/v1/events/stream` with the same filters as search; Redis
+  pub/sub so multiple API replicas fan out.
+* Retention policies per service/environment; scheduled purge; evaluate
+  time-based partitioning of `events`.
+
+## M8 — Hardening & deployment ⬜
+
+* Per-service API keys for ingestion, rate limiting, request size limits.
+* Production Compose/ECS task definitions, RDS parameters, backups, runbook.
+* Load test of the ingest path and documented capacity numbers.

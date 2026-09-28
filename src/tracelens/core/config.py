@@ -1,0 +1,97 @@
+"""Environment-based application configuration.
+
+Every setting is read from the environment (or a local ``.env`` file) with the
+``TRACELENS_`` prefix. There are no hard-coded credentials: ``database_url`` is
+required and must be supplied by the environment.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+
+class Environment(str, Enum):
+    development = "development"
+    test = "test"
+    production = "production"
+
+
+class LogFormat(str, Enum):
+    json = "json"
+    console = "console"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="TRACELENS_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "tracelens"
+    env: Environment = Environment.development
+
+    # Database
+    database_url: str = Field(
+        ...,
+        description="SQLAlchemy URL for PostgreSQL, e.g. postgresql+psycopg://user:pass@host/db",
+    )
+    db_pool_size: int = Field(5, ge=1, le=100)
+    db_max_overflow: int = Field(10, ge=0, le=100)
+    db_echo: bool = False
+
+    # Logging
+    log_level: str = "INFO"
+    log_format: LogFormat = LogFormat.json
+
+    # Ingestion
+    max_batch_size: int = Field(1000, ge=1, le=10_000)
+
+    # Query pagination
+    default_page_size: int = Field(100, ge=1)
+    max_page_size: int = Field(1000, ge=1, le=10_000)
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalise_log_level(cls, value: object) -> str:
+        level = str(value).upper()
+        if level not in _VALID_LOG_LEVELS:
+            raise ValueError(f"log_level must be one of {sorted(_VALID_LOG_LEVELS)}")
+        return level
+
+    @field_validator("database_url")
+    @classmethod
+    def _normalise_database_url(cls, value: str) -> str:
+        """Accept plain ``postgresql://`` URLs and pin them to the psycopg v3 driver."""
+        if value.startswith("postgres://"):
+            value = "postgresql://" + value[len("postgres://") :]
+        if value.startswith("postgresql://"):
+            value = "postgresql+psycopg://" + value[len("postgresql://") :]
+        if not value.startswith("postgresql+psycopg://"):
+            raise ValueError("database_url must be a PostgreSQL URL (postgresql+psycopg://...)")
+        return value
+
+    @model_validator(mode="after")
+    def _check_page_sizes(self) -> Settings:
+        if self.default_page_size > self.max_page_size:
+            raise ValueError("default_page_size cannot exceed max_page_size")
+        return self
+
+    @property
+    def is_production(self) -> bool:
+        return self.env is Environment.production
+
+
+def get_settings() -> Settings:
+    """Build settings from the current environment.
+
+    Not cached on purpose: the application stores its settings on ``app.state``
+    at start-up, and tests construct their own instances.
+    """
+    return Settings()  # database_url is supplied by the environment
