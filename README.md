@@ -1,13 +1,14 @@
 # TraceLens
 
 A small, production-style observability platform. Applications send events/logs
-to TraceLens; it stores them in PostgreSQL and exposes a searchable API with
-health probes, structured logs and a migration-managed schema. Reliability
-metrics, Prometheus/Grafana dashboards, tracing and alerting are on the
+to TraceLens; it stores them in PostgreSQL, exposes a searchable API and
+computes reliability metrics (error rate, latency percentiles, time series),
+with health probes, structured logs and a migration-managed schema.
+Prometheus/Grafana dashboards, tracing and alerting are on the
 [roadmap](docs/milestones.md).
 
-**Status:** Milestone 1 (foundation & ingestion) is complete. Everything below
-exists and is covered by tests.
+**Status:** Milestones 1 (foundation & ingestion) and 2 (reliability metrics)
+are complete. Everything below exists and is covered by tests.
 
 ## What works today
 
@@ -17,6 +18,15 @@ exists and is covered by tests.
   `level`, `status_code`, `status_class`, `route`, `method`, `correlation_id`,
   `from`, `to`) and cursor pagination
 - Single event lookup: `GET /api/v1/events/{id}`
+- Reliability metrics computed in PostgreSQL, all filterable by `service`,
+  `environment`, `route`, `from`, `to` (default window: the last hour):
+  - `GET /api/v1/metrics/error-rate`: total, errors, error rate. An error is a
+    5xx status or a level of ERROR/CRITICAL
+  - `GET /api/v1/metrics/latency`: count, avg/min/max, p50/p95/p99
+  - `GET /api/v1/metrics/timeseries?bucket=5m`: both metrics per bucket
+    (`1m`, `5m`, `15m`, `1h`, `1d`), aligned to the window start and gap-filled
+  - `GET /api/v1/metrics/services`: per-service summary for a dashboard
+    landing page, including services with no recent events
 - `GET /health` (liveness) and `GET /ready` (readiness, checks PostgreSQL)
 - JSON or console structured logs, one access line per request, `X-Request-ID`
   on every response, and a single JSON error envelope for all non-2xx responses
@@ -63,6 +73,12 @@ curl -s -X POST localhost:8000/api/v1/events \
         "message": "db timeout", "correlation_id": "req-42"}]}'
 
 curl -s 'localhost:8000/api/v1/events?service=checkout-api&status_class=5xx&limit=20'
+
+curl -s 'localhost:8000/api/v1/metrics/latency?service=checkout-api&from=2026-09-26T00:00:00Z&to=2026-09-27T00:00:00Z'
+# {"window": {...}, "scope": {...}, "count": 1, "avg_ms": 812.4, "min_ms": 812.4, "max_ms": 812.4,
+#  "p50_ms": 812.4, "p95_ms": 812.4, "p99_ms": 812.4}
+
+curl -s 'localhost:8000/api/v1/metrics/timeseries?bucket=1h&from=2026-09-26T00:00:00Z&to=2026-09-27T00:00:00Z'
 ```
 
 Errors always look like:
@@ -85,6 +101,8 @@ All settings are environment variables prefixed with `TRACELENS_` (a local
 | `TRACELENS_MAX_BATCH_SIZE` | `1000` | Max events per ingest request |
 | `TRACELENS_DEFAULT_PAGE_SIZE` | `100` | Page size when `limit` is omitted |
 | `TRACELENS_MAX_PAGE_SIZE` | `1000` | Largest accepted `limit` |
+| `TRACELENS_DEFAULT_METRICS_WINDOW_MINUTES` | `60` | Metrics window when `from`/`to` are omitted |
+| `TRACELENS_MAX_TIMESERIES_POINTS` | `1000` | Largest number of buckets a `timeseries` call may return |
 | `TRACELENS_DB_POOL_SIZE` / `_DB_MAX_OVERFLOW` | `5` / `10` | Connection pool |
 | `TRACELENS_DB_ECHO` | `false` | Log SQL statements |
 
@@ -132,6 +150,6 @@ docs/            architecture.md  milestones.md
 
 ## Roadmap
 
-See [docs/milestones.md](docs/milestones.md): reliability metrics → Prometheus
-& Grafana → OpenTelemetry → alert rules & incidents → anomaly detection → live
-streaming & retention → hardening & deployment.
+See [docs/milestones.md](docs/milestones.md): Prometheus & Grafana →
+OpenTelemetry → alert rules & incidents → anomaly detection → live streaming &
+retention → hardening & deployment.

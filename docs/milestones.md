@@ -15,18 +15,24 @@ Python 3.10/3.12 against a PostgreSQL service, Docker build).
 Acceptance: `pytest` green against a real PostgreSQL; migrations are
 reversible and in sync with the models; `docker compose up` serves `/docs`.
 
-## M2 — Reliability metrics 🔜
+## M2 — Reliability metrics ✅
 
-* `GET /api/v1/metrics/error-rate` — total, errors (5xx or level ≥ ERROR),
-  ratio; filter by service/environment/route/time window.
-* `GET /api/v1/metrics/latency` — count, avg, p50/p95/p99, max using
+* `GET /api/v1/metrics/error-rate` — total, errors (5xx or level
+  ERROR/CRITICAL), ratio; filters: service/environment/route/window.
+* `GET /api/v1/metrics/latency` — count, avg/min/max, p50/p95/p99 via
   `percentile_cont`; same filters.
-* `GET /api/v1/metrics/timeseries` — both metrics bucketed by `date_trunc`
-  (1m/5m/1h) for charting.
-* Per-service summary endpoint for a dashboard landing page.
-* Index review for the aggregate query shapes.
+* `GET /api/v1/metrics/timeseries` — both metrics per bucket (`1m`, `5m`,
+  `15m`, `1h`, `1d`) using `date_bin`, aligned to the window start and
+  gap-filled; capped by `TRACELENS_MAX_TIMESERIES_POINTS`.
+* `GET /api/v1/metrics/services` — per-service summary including services
+  with no events in the window.
+* Window defaults (`TRACELENS_DEFAULT_METRICS_WINDOW_MINUTES`), 404 for an
+  unregistered `service` filter, index review documented in architecture.md.
 
-## M3 — Prometheus & Grafana ⬜
+Acceptance: integration tests assert exact `percentile_cont` values,
+bucket alignment/gap filling and filter behaviour on a real PostgreSQL.
+
+## M3 — Prometheus & Grafana 🔜
 
 * `/metrics` (prometheus_client): TraceLens' own HTTP request count/latency
   histograms, ingestion counters, DB pool gauges, plus ingested-event counters

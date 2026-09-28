@@ -53,6 +53,8 @@ COMMON_SETTINGS: dict[str, Any] = {
     "max_batch_size": 50,
     "default_page_size": 10,
     "max_page_size": 100,
+    "default_metrics_window_minutes": 60,
+    "max_timeseries_points": 100,
 }
 
 

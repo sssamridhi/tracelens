@@ -72,6 +72,9 @@ the response, and present even on 500s.
 | Errors | One JSON envelope `{"error": {code, message, details}}` for every non-2xx | Clients handle one shape; validation errors never echo input back. |
 | Configuration | `pydantic-settings`, `TRACELENS_*` env vars, `database_url` required | No credentials in code; twelve-factor style. |
 | Logging | stdlib `logging` with JSON or console formatter, request-id aware | No extra dependency; JSON lines feed any log shipper. |
+| Metrics maths | Computed in PostgreSQL (`count … FILTER`, `percentile_cont`, `date_bin`) | One round-trip per metric, exact percentiles, no in-process aggregation over raw rows. |
+| Error definition | `status_code >= 500 OR level IN (ERROR, CRITICAL)` in `repositories/metrics.py` | One definition shared by every metric; 4xx are client faults, not service failures. |
+| Metric windows | Half-open, `to` defaults to now, `from` to `to - default window`; time-series buckets aligned to `from` | Same semantics as search; charts get stable, gap-filled bucket edges. |
 
 ## Database schema
 
@@ -107,7 +110,15 @@ Constraint and index names follow the convention in `db/base.py` so Alembic
 can always generate reversible migrations. Retention/partitioning of `events`
 is deferred to the retention milestone.
 
-## API surface (Milestone 1)
+Index review for the metric queries (Milestone 2): every aggregate filters on
+`timestamp` and optionally `service_id`, which `ix_events_timestamp` and
+`ix_events_service_id_timestamp` already serve as range scans. `environment`
+and `route` are applied as post-filters on those scans, and the per-service
+summary groups a single range scan by `service_id`. No new index was added;
+a `(service_id, route, timestamp)` index is the first candidate if route-level
+dashboards become hot.
+
+## API surface (Milestones 1-2)
 
 | Method | Path | Purpose | Success |
 |---|---|---|---|
@@ -119,10 +130,19 @@ is deferred to the retention milestone.
 | POST | `/api/v1/events` | Ingest 1..N events atomically | 201 |
 | GET | `/api/v1/events` | Search with filters + cursor pagination | 200 |
 | GET | `/api/v1/events/{id}` | Get one event | 200 / 404 |
+| GET | `/api/v1/metrics/error-rate` | total, errors, error_rate for a window | 200 / 404 |
+| GET | `/api/v1/metrics/latency` | count, avg/min/max, p50/p95/p99 | 200 / 404 |
+| GET | `/api/v1/metrics/timeseries` | both metrics per bucket (`1m`,`5m`,`15m`,`1h`,`1d`) | 200 / 404 / 422 |
+| GET | `/api/v1/metrics/services` | per-service summary incl. idle services | 200 |
 
 Filters on `GET /api/v1/events`: `service`, `environment`, `level`,
 `status_code`, `status_class` (`1xx`..`5xx`), `route`, `method`,
-`correlation_id`, `from`, `to`, `limit`, `cursor`. Interactive docs at `/docs`.
+`correlation_id`, `from`, `to`, `limit`, `cursor`.
+
+Filters on `/api/v1/metrics/*`: `service` (404 if unregistered),
+`environment`, `route`, `from`, `to`; `timeseries` adds `bucket` and rejects
+windows that would exceed `TRACELENS_MAX_TIMESERIES_POINTS`. Interactive docs
+at `/docs`.
 
 ## Repository layout
 
@@ -130,10 +150,10 @@ Filters on `GET /api/v1/events`: `service`, `environment`, `level`,
 src/tracelens/
   app.py            create_app() factory        main.py   ASGI entry point
   core/             config.py  logging.py  exceptions.py
-  api/              deps.py  errors.py  middleware.py  health.py  v1/{router,services,events}.py
-  schemas/          common.py  pagination.py  services.py  events.py  health.py
-  services/         registry.py  ingestion.py  queries.py
-  repositories/     services.py  events.py
+  api/              deps.py  errors.py  middleware.py  health.py  v1/{router,services,events,metrics}.py
+  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  health.py
+  services/         registry.py  ingestion.py  queries.py  metrics.py
+  repositories/     services.py  events.py  metrics.py
   db/               base.py  session.py  models/{service,event}.py
 alembic/            env.py + versions/          tests/   unit/  integration/  conftest.py
 docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/

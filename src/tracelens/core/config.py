@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     default_page_size: int = Field(100, ge=1)
     max_page_size: int = Field(1000, ge=1, le=10_000)
 
+    # Metrics
+    default_metrics_window_minutes: int = Field(60, ge=1, le=60 * 24 * 90)
+    max_timeseries_points: int = Field(1000, ge=1, le=100_000)
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalise_log_level(cls, value: object) -> str:
