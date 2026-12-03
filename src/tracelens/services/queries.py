@@ -28,6 +28,8 @@ def to_event_out(event: Event) -> EventOut:
         level=EventLevel(event.level),
         message=event.message,
         correlation_id=event.correlation_id,
+        trace_id=event.trace_id,
+        span_id=event.span_id,
     )
 
 
@@ -59,6 +61,7 @@ class EventQueryService:
             route=params.route,
             method=params.method.value if params.method is not None else None,
             correlation_id=params.correlation_id,
+            trace_id=params.trace_id,
             from_ts=params.from_ts,
             to_ts=params.to_ts,
             cursor=Cursor.decode(params.cursor) if params.cursor else None,

@@ -25,8 +25,13 @@ milestones) derives reliability metrics, dashboards and alerts from them.
                                   ┌──────────────────────┐     ┌──────────────────────┐
                                   │      Prometheus      │ ──▶ │       Grafana        │  provisioned
                                   └──────────────────────┘     └──────────────────────┘  dashboard
+                                                                          ▲              + Tempo
+                                  OTLP/HTTP spans (opt-in)                │              datasource
+                                  ┌──────────────────────┐                │
+                                  │     Grafana Tempo    │ ───────────────┘
+                                  └──────────────────────┘
 
- Planned (see milestones.md):  OpenTelemetry traces, alert engine, WebSocket tail
+ Planned (see milestones.md):  alert engine, anomaly detection, WebSocket tail
 ```
 
 ## Layering inside the API service
@@ -65,6 +70,17 @@ Every request gets an `X-Request-ID` (incoming value honoured if well-formed)
 that is bound to a context variable, included in every log line, echoed in
 the response, and present even on 500s.
 
+**Tracing** (when `TRACELENS_OTEL_ENABLED=true`) — the OpenTelemetry FastAPI
+middleware is the outermost layer and opens a SERVER span per request
+(`/health`, `/ready` and `/metrics` excluded). `RequestContextMiddleware` runs
+inside it and renames the span to `METHOD /route/{template}`, setting
+`http.route` and `tracelens.request_id`. Every SQL statement issued through the
+engine becomes a CLIENT child span (`db.system`, `db.statement`). Spans are
+exported with a `BatchSpanProcessor` over OTLP/HTTP; log lines emitted inside
+a span carry `trace_id`/`span_id`, so a log line can be jumped to its trace.
+The lifespan shuts the provider down (flushing the batch) before disposing the
+engine.
+
 ## Key decisions
 
 | Decision | Choice | Why |
@@ -84,6 +100,8 @@ the response, and present even on 500s.
 | Prometheus registry | One private `CollectorRegistry` per app instance, rendered by `GET /metrics` | Several apps can live in one process (tests); no global state. Single-process uvicorn only; multi-process mode is not wired. |
 | HTTP `route` label | Request path matched against the app's own OpenAPI route templates | Bounded cardinality (`/api/v1/events/{event_id}`, never raw ids) without depending on FastAPI routing internals. |
 | Grafana dashboard | Committed JSON, provisioned read-only; a test checks every PromQL query against the registry | The dashboard cannot silently drift from the instrumentation. |
+| Tracer provider | Per app instance on `app.state.tracing`, never installed globally; SQLAlchemy instrumented per engine with `EngineTracer` | Same reasoning as the registry: independent apps in one process, deterministic tests with an in-memory exporter. |
+| Trace context on events | `trace_id`/`span_id` columns; `traceparent` accepted on ingest and parsed, never stored verbatim | Producers can forward their W3C header unchanged; TraceLens stores the canonical ids and indexes `trace_id` for Tempo → events lookups. |
 
 ## Database schema
 
@@ -108,11 +126,14 @@ events
   level           varchar(10)   NOT NULL CHECK IN (DEBUG, INFO, WARNING, ERROR, CRITICAL)
   message         text          NOT NULL
   correlation_id  varchar(128)  NULL
+  trace_id        varchar(32)   NULL   W3C trace id, lowercase hex (M4)
+  span_id         varchar(16)   NULL   W3C span id, lowercase hex (M4)
 
 indexes
   ix_events_service_id_timestamp (service_id, timestamp)   -- "service X, newest first"
   ix_events_timestamp            (timestamp)               -- global timeline
   ix_events_correlation_id       (correlation_id) WHERE correlation_id IS NOT NULL
+  ix_events_trace_id             (trace_id)       WHERE trace_id IS NOT NULL
 ```
 
 Constraint and index names follow the convention in `db/base.py` so Alembic
@@ -144,7 +165,7 @@ Prometheus scrapes `api:8000/metrics` every 15 s (`docker/prometheus/prometheus.
 Grafana is provisioned with that datasource and the `TraceLens overview`
 dashboard (`docker/grafana/`).
 
-## API surface (Milestones 1-3)
+## API surface (Milestones 1-4)
 
 | Method | Path | Purpose | Success |
 |---|---|---|---|
@@ -164,7 +185,11 @@ dashboard (`docker/grafana/`).
 
 Filters on `GET /api/v1/events`: `service`, `environment`, `level`,
 `status_code`, `status_class` (`1xx`..`5xx`), `route`, `method`,
-`correlation_id`, `from`, `to`, `limit`, `cursor`.
+`correlation_id`, `trace_id`, `from`, `to`, `limit`, `cursor`.
+
+Ingest payloads (`POST /api/v1/events`) accept, per event, optional `trace_id`
+(32 hex) and `span_id` (16 hex), or a `traceparent`
+(`00-<trace_id>-<span_id>-<flags>`) which is parsed into them.
 
 Filters on `/api/v1/metrics/*`: `service` (404 if unregistered),
 `environment`, `route`, `from`, `to`; `timeseries` adds `bucket` and rejects

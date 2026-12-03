@@ -66,6 +66,29 @@ def test_ingested_event_round_trips_with_utc_timestamp(client: TestClient) -> No
     assert body["correlation_id"] == "req-1"
 
 
+def test_trace_context_round_trips(client: TestClient) -> None:
+    register(client, "checkout-api")
+    trace, span = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+    ids = client.post(
+        "/api/v1/events",
+        json={
+            "events": [
+                event(traceparent=f"00-{trace}-{span}-01"),
+                event(trace_id=trace, span_id="00f067aa0ba902b8"),
+                event(),
+            ]
+        },
+    ).json()["ids"]
+
+    rows = [client.get(f"/api/v1/events/{event_id}").json() for event_id in ids]
+    assert [(row["trace_id"], row["span_id"]) for row in rows] == [
+        (trace, span),
+        (trace, "00f067aa0ba902b8"),
+        (None, None),
+    ]
+    assert "traceparent" not in rows[0]
+
+
 def test_optional_fields_may_be_omitted(client: TestClient) -> None:
     register(client, "worker")
     minimal = {

@@ -57,7 +57,14 @@ def seeded(client: TestClient) -> TestClient:
             make(1, level="ERROR", status_code=500, message="db timeout", correlation_id="c-1"),
             make(2, environment="staging", status_code=404, method="GET", route="/api/orders/9"),
             make(3, service="auth-api", route="/login", status_code=401, level="WARNING"),
-            make(4, service="auth-api", route="/login", status_code=200, correlation_id="c-1"),
+            make(
+                4,
+                service="auth-api",
+                route="/login",
+                status_code=200,
+                correlation_id="c-1",
+                traceparent="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            ),
         ],
     )
     return client
@@ -86,6 +93,8 @@ def test_results_are_newest_first(seeded: TestClient) -> None:
         ({"route": "/login"}, ["event at +4m", "event at +3m"]),
         ({"method": "get"}, ["event at +2m"]),
         ({"correlation_id": "c-1"}, ["event at +4m", "db timeout"]),
+        ({"trace_id": "4BF92F3577B34DA6A3CE929D0E0E4736"}, ["event at +4m"]),
+        ({"trace_id": "0" * 32}, []),
         ({"service": "auth-api", "status_class": "2xx"}, ["event at +4m"]),
         ({"service": "ghost"}, []),
     ],

@@ -6,7 +6,9 @@ Two output formats are supported:
 * ``console`` - human-readable, for local development
 
 Both include the current request id (see ``tracelens.api.middleware``) when one
-is bound to the context, and any ``extra={...}`` fields passed to the logger.
+is bound to the context, the active OpenTelemetry ``trace_id``/``span_id`` when
+tracing is enabled (so a log line can be jumped to its trace in Grafana), and
+any ``extra={...}`` fields passed to the logger.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from tracelens.core.config import LogFormat, Settings
+from tracelens.observability.tracing import current_trace_ids
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
@@ -53,6 +56,9 @@ class JsonFormatter(logging.Formatter):
         request_id = request_id_var.get()
         if request_id:
             payload["request_id"] = request_id
+        ids = current_trace_ids()
+        if ids is not None:
+            payload["trace_id"], payload["span_id"] = ids
         payload.update(_extra_fields(record))
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
@@ -67,6 +73,9 @@ class ConsoleFormatter(logging.Formatter):
             f"{record.name}: {record.getMessage()}"
         )
         extras = _extra_fields(record)
+        ids = current_trace_ids()
+        if ids is not None:
+            extras = {"trace_id": ids[0], "span_id": ids[1], **extras}
         if extras:
             line += " " + " ".join(f"{k}={v}" for k, v in extras.items())
         if record.exc_info:

@@ -47,6 +47,9 @@ class Event(Base):
     level: Mapped[str] = mapped_column(String(10), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(128))
+    # W3C trace context of the request that produced the event (lowercase hex).
+    trace_id: Mapped[str | None] = mapped_column(String(32))
+    span_id: Mapped[str | None] = mapped_column(String(16))
 
     # Services are few and small; an inner join is cheap and lets responses
     # carry the service name without a second query.
@@ -63,6 +66,8 @@ class Event(Base):
             "correlation_id",
             postgresql_where=text("correlation_id IS NOT NULL"),
         ),
+        # Jump from a trace in Tempo to the events it produced.
+        Index("ix_events_trace_id", "trace_id", postgresql_where=text("trace_id IS NOT NULL")),
         CheckConstraint(
             "status_code IS NULL OR (status_code >= 100 AND status_code <= 599)",
             name="status_code_range",

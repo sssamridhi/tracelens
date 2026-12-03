@@ -61,6 +61,20 @@ class Settings(BaseSettings):
     default_metrics_window_minutes: int = Field(60, ge=1, le=60 * 24 * 90)
     max_timeseries_points: int = Field(1000, ge=1, le=100_000)
 
+    # OpenTelemetry tracing (off unless explicitly enabled)
+    otel_enabled: bool = False
+    otel_service_name: str | None = Field(
+        None, description="Resource service.name; defaults to app_name."
+    )
+    otel_exporter_otlp_endpoint: str | None = Field(
+        None,
+        description="OTLP/HTTP traces endpoint, e.g. http://tempo:4318/v1/traces",
+    )
+    otel_console_export: bool = Field(
+        False, description="Also print finished spans to stdout (development only)."
+    )
+    otel_sample_ratio: float = Field(1.0, ge=0.0, le=1.0)
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalise_log_level(cls, value: object) -> str:
@@ -86,6 +100,18 @@ class Settings(BaseSettings):
         if self.default_page_size > self.max_page_size:
             raise ValueError("default_page_size cannot exceed max_page_size")
         return self
+
+    @model_validator(mode="after")
+    def _check_tracing(self) -> Settings:
+        if self.otel_enabled and not (self.otel_exporter_otlp_endpoint or self.otel_console_export):
+            raise ValueError(
+                "otel_enabled requires otel_exporter_otlp_endpoint or otel_console_export"
+            )
+        return self
+
+    @property
+    def otel_resolved_service_name(self) -> str:
+        return self.otel_service_name or self.app_name
 
     @property
     def is_production(self) -> bool:

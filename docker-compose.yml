@@ -1,4 +1,4 @@
-# Local development stack: PostgreSQL + the TraceLens API + Prometheus + Grafana.
+# Local development stack: PostgreSQL + the TraceLens API + Prometheus + Grafana + Tempo (traces).
 # Credentials below are development defaults; override them in a .env file.
 services:
   db:
@@ -22,10 +22,14 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      tempo:
+        condition: service_started
     environment:
       TRACELENS_ENV: development
       TRACELENS_LOG_FORMAT: json
       TRACELENS_LOG_LEVEL: ${TRACELENS_LOG_LEVEL:-INFO}
+      TRACELENS_OTEL_ENABLED: "true"
+      TRACELENS_OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318/v1/traces
       TRACELENS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tracelens}:${POSTGRES_PASSWORD:-tracelens}@db:5432/${POSTGRES_DB:-tracelens}
     ports:
       - "8000:8000"
@@ -46,10 +50,20 @@ services:
     ports:
       - "9090:9090"
 
+  tempo:
+    image: grafana/tempo:2.10.10
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    volumes:
+      - ./docker/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tracelens-tempo:/var/tempo
+    ports:
+      - "3200:3200"
+
   grafana:
     image: grafana/grafana:13.2.2
     depends_on:
       - prometheus
+      - tempo
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
@@ -65,3 +79,4 @@ volumes:
   tracelens-pgdata:
   tracelens-prometheus:
   tracelens-grafana:
+  tracelens-tempo:

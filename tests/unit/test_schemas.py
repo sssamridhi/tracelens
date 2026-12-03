@@ -43,6 +43,48 @@ def test_method_and_level_accept_lower_case() -> None:
     assert event.level is EventLevel.ERROR
 
 
+TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+SPAN = "00f067aa0ba902b7"
+
+
+def test_trace_context_fields_are_optional_and_lower_cased() -> None:
+    assert EventIn(**BASE_EVENT).trace_id is None
+    event = EventIn(**{**BASE_EVENT, "trace_id": TRACE.upper(), "span_id": SPAN.upper()})
+    assert (event.trace_id, event.span_id) == (TRACE, SPAN)
+
+
+def test_traceparent_is_parsed_into_trace_and_span_ids() -> None:
+    event = EventIn(**{**BASE_EVENT, "traceparent": f"00-{TRACE}-{SPAN}-01"})
+    assert (event.trace_id, event.span_id) == (TRACE, SPAN)
+    # Input-only: it is not part of the stored/serialised representation.
+    assert "traceparent" not in event.model_dump()
+
+
+@pytest.mark.parametrize(
+    "traceparent",
+    [
+        "not-a-traceparent",
+        f"00-{TRACE}-{SPAN}",  # missing flags
+        f"00-{'0' * 32}-{SPAN}-01",  # all-zero trace id is invalid per W3C
+        f"00-{TRACE}-{'0' * 16}-01",
+    ],
+)
+def test_malformed_traceparent_is_rejected(traceparent: str) -> None:
+    with pytest.raises(ValidationError):
+        EventIn(**{**BASE_EVENT, "traceparent": traceparent})
+
+
+def test_traceparent_conflicting_with_explicit_ids_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="conflicts"):
+        EventIn(**{**BASE_EVENT, "traceparent": f"00-{TRACE}-{SPAN}-01", "trace_id": "a" * 32})
+
+
+@pytest.mark.parametrize("field, value", [("trace_id", "abc"), ("span_id", "x" * 16)])
+def test_invalid_trace_ids_are_rejected(field: str, value: str) -> None:
+    with pytest.raises(ValidationError):
+        EventIn(**{**BASE_EVENT, field: value})
+
+
 def test_level_defaults_to_info() -> None:
     assert EventIn(**BASE_EVENT).level is EventLevel.INFO
 

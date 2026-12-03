@@ -21,7 +21,7 @@ each integration test.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,11 @@ TEST_DB_NAME = "tracelens_test"
 
 # Let TRACELENS_TEST_DATABASE_URL come from a local .env as well as the environment.
 load_dotenv(ROOT / ".env", override=False)
+
+# Port 1 never hosts PostgreSQL; connect_timeout keeps readiness checks fast.
+UNREACHABLE_DATABASE_URL = (
+    "postgresql+psycopg://tracelens:none@127.0.0.1:1/tracelens?connect_timeout=1"
+)
 
 # Deliberately small limits so batch/page boundaries are cheap to exercise.
 COMMON_SETTINGS: dict[str, Any] = {
@@ -69,12 +74,28 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(scope="session")
 def unit_settings() -> Settings:
-    # Port 1 never hosts PostgreSQL; connect_timeout keeps readiness checks fast.
-    return Settings(
-        _env_file=None,
-        database_url="postgresql+psycopg://tracelens:none@127.0.0.1:1/tracelens?connect_timeout=1",
-        **COMMON_SETTINGS,
-    )
+    return Settings(_env_file=None, database_url=UNREACHABLE_DATABASE_URL, **COMMON_SETTINGS)
+
+
+@pytest.fixture(scope="session")
+def traced_settings(unit_settings: Settings) -> Callable[..., Settings]:
+    """Build settings with tracing enabled; ``database_url`` defaults to the unreachable DSN.
+
+    ``otel_console_export`` is set only to satisfy validation; tests inject an
+    in-memory exporter through ``create_app(..., span_exporter=...)``.
+    """
+
+    def make(**overrides: Any) -> Settings:
+        values: dict[str, Any] = {
+            **COMMON_SETTINGS,
+            "database_url": unit_settings.database_url,
+            "otel_enabled": True,
+            "otel_console_export": True,
+        }
+        values.update(overrides)
+        return Settings(_env_file=None, **values)
+
+    return make
 
 
 @pytest.fixture(scope="session")

@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from opentelemetry.sdk.trace.export import SpanExporter
 
 from tracelens import __version__
 from tracelens.api import health, prometheus
@@ -18,6 +19,7 @@ from tracelens.core.logging import configure_logging
 from tracelens.db.session import build_engine, build_session_factory
 from tracelens.observability.metrics import Metrics
 from tracelens.observability.routes import RouteTemplates
+from tracelens.observability.tracing import configure_tracing
 
 log = logging.getLogger(__name__)
 
@@ -29,11 +31,18 @@ them through a searchable API.
 * **events** - ingest batches and query the timeline with filters and cursor pagination
 * **metrics** - error rate, latency percentiles, time series and per-service summaries
 * **health** - liveness (`/health`) and readiness (`/ready`) probes
-* **observability** - Prometheus exposition at `/metrics`
+* **observability** - Prometheus exposition at `/metrics`; OpenTelemetry traces (opt-in)
 """
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, *, span_exporter: SpanExporter | None = None
+) -> FastAPI:
+    """Build the application.
+
+    ``span_exporter`` overrides the exporter chosen from settings; it exists so
+    tests can capture spans in memory.
+    """
     settings = settings or get_settings()
     configure_logging(settings)
 
@@ -49,6 +58,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             extra={"version": __version__, "env": settings.env.value},
         )
         yield
+        if app.state.tracing is not None:
+            app.state.tracing.shutdown()
         engine.dispose()
         log.info("application stopped")
 
@@ -71,5 +82,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # After the routes are registered so the route-template table is complete.
     app.add_middleware(
         RequestContextMiddleware, metrics=metrics, route_templates=RouteTemplates.from_app(app)
+    )
+    # Last, so the OpenTelemetry middleware wraps everything above.
+    app.state.tracing = configure_tracing(
+        app, engine, settings, version=__version__, exporter=span_exporter
     )
     return app

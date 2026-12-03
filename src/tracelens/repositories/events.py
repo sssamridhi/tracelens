@@ -26,6 +26,7 @@ class EventSearch:
     route: str | None = None
     method: str | None = None
     correlation_id: str | None = None
+    trace_id: str | None = None
     from_ts: datetime | None = None
     to_ts: datetime | None = None
     cursor: Cursor | None = None
@@ -68,6 +69,8 @@ class EventRepository:
             stmt = stmt.where(Event.method == criteria.method)
         if criteria.correlation_id is not None:
             stmt = stmt.where(Event.correlation_id == criteria.correlation_id)
+        if criteria.trace_id is not None:
+            stmt = stmt.where(Event.trace_id == criteria.trace_id)
         if criteria.from_ts is not None:
             stmt = stmt.where(Event.timestamp >= criteria.from_ts)
         if criteria.to_ts is not None:

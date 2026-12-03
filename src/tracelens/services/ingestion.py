@@ -61,6 +61,8 @@ class IngestionService:
                 level=event.level.value,
                 message=event.message,
                 correlation_id=event.correlation_id,
+                trace_id=event.trace_id,
+                span_id=event.span_id,
             )
             for event in batch.events
         ]

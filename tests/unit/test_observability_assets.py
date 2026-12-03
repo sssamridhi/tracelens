@@ -33,13 +33,34 @@ def test_prometheus_scrapes_the_api_metrics_endpoint() -> None:
     assert api["static_configs"][0]["targets"] == ["api:8000"]
 
 
-def test_grafana_datasource_points_at_prometheus_service() -> None:
+def test_grafana_datasources_point_at_prometheus_and_tempo_services() -> None:
     config = load_yaml(DOCKER / "grafana" / "provisioning" / "datasources" / "prometheus.yml")
-    (datasource,) = config["datasources"]
-    assert datasource["uid"] == DATASOURCE_UID
-    assert datasource["type"] == "prometheus"
-    assert datasource["url"] == "http://prometheus:9090"
-    assert datasource["isDefault"] is True
+    by_uid = {ds["uid"]: ds for ds in config["datasources"]}
+    assert set(by_uid) == {DATASOURCE_UID, "tempo"}
+
+    prometheus = by_uid[DATASOURCE_UID]
+    assert prometheus["type"] == "prometheus"
+    assert prometheus["url"] == "http://prometheus:9090"
+    assert prometheus["isDefault"] is True
+
+    tempo = by_uid["tempo"]
+    assert tempo["type"] == "tempo"
+    assert tempo["url"] == "http://tempo:3200"
+    assert tempo.get("isDefault", False) is False
+
+
+def test_tempo_listens_where_the_api_and_grafana_expect() -> None:
+    tempo = load_yaml(DOCKER / "tempo" / "tempo.yml")
+    assert tempo["server"]["http_listen_port"] == 3200
+    protocols = tempo["distributor"]["receivers"]["otlp"]["protocols"]
+    assert protocols["http"]["endpoint"].endswith(":4318")
+
+    compose = load_yaml(ROOT / "docker-compose.yml")
+    api_env = compose["services"]["api"]["environment"]
+    assert api_env["TRACELENS_OTEL_ENABLED"] == "true"
+    assert api_env["TRACELENS_OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://tempo:4318/v1/traces"
+    assert "tempo" in compose["services"]["api"]["depends_on"]
+    assert "tempo" in compose["services"]["grafana"]["depends_on"]
 
 
 def test_dashboard_provider_path_matches_compose_mount() -> None:

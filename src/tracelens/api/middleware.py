@@ -7,6 +7,8 @@
   and duration.
 * Records the Prometheus HTTP metrics (count, duration, in-progress) with the
   matched route template as the ``route`` label.
+* Enriches the active OpenTelemetry span (if tracing is enabled) with the
+  route template and request id.
 * Converts any unhandled exception into the 500 error envelope. This has to
   happen here rather than in a FastAPI ``Exception`` handler: Starlette runs
   those in its outermost middleware, after this one has already unwound, so the
@@ -20,6 +22,7 @@ import re
 import time
 from uuid import uuid4
 
+from opentelemetry import trace
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -42,6 +45,22 @@ def _incoming_request_id(scope: Scope) -> str | None:
     return None
 
 
+def _enrich_span(*, request_id: str, method: str, route: str) -> None:
+    """Name the active server span by route template and attach the request id.
+
+    The FastAPI instrumentation runs outside this middleware (when tracing is
+    enabled), so the current span is the request's SERVER span. With lazily
+    included routers Starlette's ``scope["route"]`` lacks the router prefix, so
+    the span is renamed with the full template resolved from the OpenAPI schema.
+    """
+    span = trace.get_current_span()
+    if not span.is_recording():
+        return
+    span.update_name(f"{method} {route}")
+    span.set_attribute("http.route", route)
+    span.set_attribute("tracelens.request_id", request_id)
+
+
 class RequestContextMiddleware:
     def __init__(self, app: ASGIApp, *, metrics: Metrics, route_templates: RouteTemplates) -> None:
         self.app = app
@@ -55,6 +74,8 @@ class RequestContextMiddleware:
 
         request_id = _incoming_request_id(scope) or uuid4().hex
         token = request_id_var.set(request_id)
+        route = self._route_templates.match(scope["path"])
+        _enrich_span(request_id=request_id, method=scope["method"], route=route)
         status_code = 500
         response_started = False
         started = time.perf_counter()
@@ -80,7 +101,6 @@ class RequestContextMiddleware:
             await response(scope, receive, send_with_request_id)
         finally:
             elapsed = time.perf_counter() - started
-            route = self._route_templates.match(scope["path"])
             self._metrics.http_in_progress.dec()
             self._metrics.observe_http(
                 method=scope["method"], route=route, status=status_code, seconds=elapsed

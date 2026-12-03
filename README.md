@@ -3,13 +3,14 @@
 A small, production-style observability platform. Applications send events/logs
 to TraceLens; it stores them in PostgreSQL, exposes a searchable API and
 computes reliability metrics (error rate, latency percentiles, time series),
-exports Prometheus metrics and ships a provisioned Grafana dashboard, with
-health probes, structured logs and a migration-managed schema. Tracing,
-alerting and anomaly detection are on the [roadmap](docs/milestones.md).
+exports Prometheus metrics, ships a provisioned Grafana dashboard and can emit
+OpenTelemetry traces to Grafana Tempo, with health probes, structured logs and
+a migration-managed schema. Alerting and anomaly detection are on the
+[roadmap](docs/milestones.md).
 
-**Status:** Milestones 1 (foundation & ingestion), 2 (reliability metrics) and
-3 (Prometheus & Grafana) are complete. Everything below exists and is covered
-by tests.
+**Status:** Milestones 1 (foundation & ingestion), 2 (reliability metrics),
+3 (Prometheus & Grafana) and 4 (OpenTelemetry tracing) are complete. Everything
+below exists and is covered by tests.
 
 ## What works today
 
@@ -17,7 +18,9 @@ by tests.
 - Atomic batch ingestion: `POST /api/v1/events` (1..`TRACELENS_MAX_BATCH_SIZE`)
 - Timeline search: `GET /api/v1/events` with filters (`service`, `environment`,
   `level`, `status_code`, `status_class`, `route`, `method`, `correlation_id`,
-  `from`, `to`) and cursor pagination
+  `trace_id`, `from`, `to`) and cursor pagination
+- Trace correlation on ingest: events may carry `trace_id`/`span_id` or a W3C
+  `traceparent` header value, stored and searchable alongside `correlation_id`
 - Single event lookup: `GET /api/v1/events/{id}`
 - Reliability metrics computed in PostgreSQL, all filterable by `service`,
   `environment`, `route`, `from`, `to` (default window: the last hour):
@@ -35,6 +38,11 @@ by tests.
 - Prometheus and Grafana in the Compose stack, with a provisioned datasource and
   the `TraceLens overview` dashboard (ingest rate, error rate, latency p50/p95/p99,
   API request rate and duration, batch outcomes, DB pool)
+- Opt-in OpenTelemetry tracing (`TRACELENS_OTEL_ENABLED=true`): a server span
+  per API request named by route template (probes and `/metrics` excluded) with
+  SQLAlchemy client spans for every statement, exported over OTLP/HTTP; log lines
+  inside a span carry `trace_id`/`span_id`. The Compose stack ships Grafana
+  Tempo as the trace backend and a provisioned Tempo datasource
 - `GET /health` (liveness) and `GET /ready` (readiness, checks PostgreSQL)
 - JSON or console structured logs, one access line per request, `X-Request-ID`
   on every response, and a single JSON error envelope for all non-2xx responses
@@ -57,11 +65,14 @@ the development credentials from `.env`.
 |---|---|---|
 | API | <http://localhost:8000> | `/docs`, `/health`, `/ready`, `/metrics` |
 | Prometheus | <http://localhost:9090> | scrapes the API every 15 s (`docker/prometheus/prometheus.yml`) |
-| Grafana | <http://localhost:3000> | login from `.env` (`admin`/`admin` by default); dashboard *TraceLens › TraceLens overview* |
+| Grafana | <http://localhost:3000> | login from `.env` (`admin`/`admin` by default); dashboard *TraceLens › TraceLens overview*; *Explore › Tempo* for traces |
+| Tempo | <http://localhost:3200> | receives the API's OTLP traces on `tempo:4318` (`docker/tempo/tempo.yml`) |
 
 Send a few events (see below), then open the Grafana dashboard: the panels
 are driven by `tracelens_events_ingested_total` and
-`tracelens_event_latency_seconds`, so they fill as soon as data arrives.
+`tracelens_event_latency_seconds`, so they fill as soon as data arrives. Each
+API request also produces a trace: in Grafana choose *Explore*, the *Tempo*
+datasource, and search for service name `tracelens`.
 
 ## Quick start without Docker
 
@@ -123,6 +134,11 @@ All settings are environment variables prefixed with `TRACELENS_` (a local
 | `TRACELENS_MAX_TIMESERIES_POINTS` | `1000` | Largest number of buckets a `timeseries` call may return |
 | `TRACELENS_DB_POOL_SIZE` / `_DB_MAX_OVERFLOW` | `5` / `10` | Connection pool |
 | `TRACELENS_DB_ECHO` | `false` | Log SQL statements |
+| `TRACELENS_OTEL_ENABLED` | `false` | Emit OpenTelemetry traces (requires an endpoint or console export) |
+| `TRACELENS_OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP/HTTP traces URL, e.g. `http://tempo:4318/v1/traces` |
+| `TRACELENS_OTEL_SERVICE_NAME` | `tracelens` | `service.name` resource attribute |
+| `TRACELENS_OTEL_SAMPLE_RATIO` | `1.0` | Head sampling ratio (`0`..`1`), parent-based |
+| `TRACELENS_OTEL_CONSOLE_EXPORT` | `false` | Also print spans to stdout (development) |
 | `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | `admin` / `admin` | Compose-only: Grafana login |
 
 ## Testing
@@ -163,13 +179,13 @@ the models produce no autogenerate diff, so schema drift fails CI.
 ```
 src/tracelens/   api/ (HTTP)  services/ (use-cases)  repositories/ (SQL)  db/ (models)  schemas/  core/  observability/
 alembic/         migration environment and versions
-docker/          Prometheus config, Grafana provisioning and dashboards
+docker/          Prometheus config, Grafana provisioning and dashboards, Tempo config
 tests/           unit/ (no DB)  integration/ (PostgreSQL)  conftest.py
 docs/            architecture.md  milestones.md
 ```
 
 ## Roadmap
 
-See [docs/milestones.md](docs/milestones.md): OpenTelemetry → alert rules &
+See [docs/milestones.md](docs/milestones.md): alert rules &
 incidents → anomaly detection → live streaming & retention → hardening &
 deployment.

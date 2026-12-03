@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from enum import Enum
 from uuid import UUID
@@ -11,6 +12,12 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from tracelens.schemas.services import SERVICE_NAME_PATTERN
 
 ENVIRONMENT_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,49}$"
+TRACE_ID_PATTERN = r"^[0-9a-f]{32}$"
+SPAN_ID_PATTERN = r"^[0-9a-f]{16}$"
+# W3C Trace Context ``traceparent``: version-trace_id-parent_id-flags.
+_TRACEPARENT = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
+_ALL_ZERO_TRACE = "0" * 32
+_ALL_ZERO_SPAN = "0" * 16
 
 
 class EventLevel(str, Enum):
@@ -69,16 +76,53 @@ class EventIn(BaseModel):
     level: EventLevel = EventLevel.INFO
     message: str = Field(..., min_length=1, max_length=10_000)
     correlation_id: str | None = Field(None, max_length=128)
+    trace_id: str | None = Field(
+        None, pattern=TRACE_ID_PATTERN, description="OpenTelemetry trace id (32 lowercase hex)."
+    )
+    span_id: str | None = Field(
+        None, pattern=SPAN_ID_PATTERN, description="OpenTelemetry span id (16 lowercase hex)."
+    )
+    traceparent: str | None = Field(
+        None,
+        exclude=True,
+        description=(
+            "W3C traceparent header (00-<trace_id>-<span_id>-<flags>). Convenience "
+            "alternative to trace_id/span_id; it is parsed and not stored verbatim."
+        ),
+        examples=["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+    )
 
     @field_validator("method", "level", mode="before")
     @classmethod
     def _upper(cls, value: object) -> object:
         return _upper_if_str(value)
 
+    @field_validator("trace_id", "span_id", "traceparent", mode="before")
+    @classmethod
+    def _lower(cls, value: object) -> object:
+        return value.lower() if isinstance(value, str) else value
+
     @field_validator("timestamp")
     @classmethod
     def _to_utc(cls, value: datetime) -> datetime:
         return value.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def _apply_traceparent(self) -> EventIn:
+        if self.traceparent is None:
+            return self
+        match = _TRACEPARENT.match(self.traceparent)
+        if match is None:
+            raise ValueError("traceparent must look like 00-<32 hex>-<16 hex>-<2 hex>")
+        _version, trace_id, span_id, _flags = match.groups()
+        if trace_id == _ALL_ZERO_TRACE or span_id == _ALL_ZERO_SPAN:
+            raise ValueError("traceparent trace_id and span_id must not be all zeros")
+        if self.trace_id is not None and self.trace_id != trace_id:
+            raise ValueError("trace_id conflicts with traceparent")
+        if self.span_id is not None and self.span_id != span_id:
+            raise ValueError("span_id conflicts with traceparent")
+        self.trace_id, self.span_id = trace_id, span_id
+        return self
 
 
 class EventBatchIn(BaseModel):
@@ -102,6 +146,8 @@ class EventOut(BaseModel):
     level: EventLevel
     message: str
     correlation_id: str | None
+    trace_id: str | None
+    span_id: str | None
 
 
 class EventBatchAccepted(BaseModel):
@@ -133,6 +179,7 @@ class EventQueryParams(BaseModel):
     route: str | None = None
     method: HttpMethod | None = None
     correlation_id: str | None = None
+    trace_id: str | None = Field(None, pattern=TRACE_ID_PATTERN)
     from_ts: AwareDatetime | None = Field(None, alias="from")
     to_ts: AwareDatetime | None = Field(None, alias="to")
     limit: int | None = Field(None, ge=1, description="Defaults to TRACELENS_DEFAULT_PAGE_SIZE.")
@@ -142,6 +189,11 @@ class EventQueryParams(BaseModel):
     @classmethod
     def _upper(cls, value: object) -> object:
         return _upper_if_str(value)
+
+    @field_validator("trace_id", mode="before")
+    @classmethod
+    def _lower(cls, value: object) -> object:
+        return value.lower() if isinstance(value, str) else value
 
     @model_validator(mode="after")
     def _check_range(self) -> EventQueryParams:

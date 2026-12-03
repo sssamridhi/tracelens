@@ -45,15 +45,28 @@ bucket alignment/gap filling and filter behaviour on a real PostgreSQL.
   ingests, the Prometheus `error` label agreeing with the SQL error definition,
   and every dashboard query validated against the registry.
 
-## M4 — OpenTelemetry 🔜
+## M4 — OpenTelemetry ✅
 
-* Instrument FastAPI, SQLAlchemy and psycopg with the OTel SDK; OTLP exporter
-  behind `TRACELENS_OTEL_*` settings (off by default).
-* Accept W3C `traceparent` on ingest; store `trace_id`/`span_id` alongside
-  `correlation_id`; correlation-id middleware propagates ids into logs.
-* Optional OpenTelemetry Collector service in Compose.
+* OTel SDK wired behind `TRACELENS_OTEL_*` settings (off by default): a
+  per-app tracer provider, FastAPI SERVER spans named by route template
+  (probes and `/metrics` excluded) and SQLAlchemy CLIENT spans per statement,
+  exported over OTLP/HTTP with parent-based ratio sampling, optional console
+  exporter, provider flushed at shutdown.
+* Log lines inside a span carry `trace_id`/`span_id`; the server span carries
+  `tracelens.request_id`, so request ids, logs and traces cross-reference.
+* Events accept `trace_id`/`span_id` or a W3C `traceparent` on ingest
+  (parsed, validated, lower-cased); stored in new indexed columns (migration
+  `b7c3e9a1f2d4`) and searchable via `?trace_id=`.
+* Compose: Grafana Tempo (`2.10.10`) as the trace backend, the API exporting to
+  it, and a provisioned Tempo datasource in Grafana. (Tempo receives OTLP
+  directly, so no separate Collector is needed for the single-service stack.)
+* Tests: tracing is off by default; span naming/attributes and exclusions with
+  an in-memory exporter; SQL child spans share the request trace against a real
+  DB; log formatter trace ids; `traceparent` parsing and conflicts; ingest
+  round-trip and search by trace id; migration up/down and metadata sync;
+  Tempo/Compose/Grafana provisioning consistency.
 
-## M5 — Alert rules & incidents ⬜
+## M5 — Alert rules & incidents 🔜
 
 * `alert_rules` table + CRUD API: metric (error-rate / p95 latency), scope
   (service/env/route), threshold, window, `for` duration.
