@@ -60,6 +60,11 @@ COMMON_SETTINGS: dict[str, Any] = {
     "max_page_size": 100,
     "default_metrics_window_minutes": 60,
     "max_timeseries_points": 100,
+    # The scheduler is exercised explicitly; tests drive evaluation by hand.
+    "alerting_enabled": False,
+    "alert_webhook_max_attempts": 3,
+    "alert_webhook_backoff_seconds": 60,
+    "max_timeline_items": 50,
 }
 
 
@@ -188,7 +193,10 @@ def app(settings: Settings) -> FastAPI:
 def clean_tables(app: FastAPI) -> Iterator[None]:
     def truncate() -> None:
         with app.state.engine.begin() as conn:
-            conn.execute(text("TRUNCATE TABLE events, services CASCADE"))
+            # DELETE in dependency order: far cheaper than TRUNCATE for tiny tables
+            # (TRUNCATE rewrites relation files, which is slow on Windows).
+            for table in ("notifications", "alert_instances", "alert_rules", "events", "services"):
+                conn.execute(text(f"DELETE FROM {table}"))
 
     truncate()
     yield

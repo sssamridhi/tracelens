@@ -66,16 +66,37 @@ bucket alignment/gap filling and filter behaviour on a real PostgreSQL.
   round-trip and search by trace id; migration up/down and metadata sync;
   Tempo/Compose/Grafana provisioning consistency.
 
-## M5 — Alert rules & incidents 🔜
+## M5 — Alert rules & incidents ✅
 
-* `alert_rules` table + CRUD API: metric (error-rate / p95 latency), scope
-  (service/env/route), threshold, window, `for` duration.
-* Evaluation loop (background task, later a separate worker) writing
-  `alert_instances` with firing/resolved transitions.
-* Incident timeline endpoint: alerts and notable events for a service/window.
-* Webhook notification channel with retries; notification log.
+* `alert_rules` (migration `f4e4eb61a0de`) + CRUD API under `/api/v1/alert-rules`:
+  metric `error_rate` or `p95_latency_ms`, scope service/environment/route
+  (service optional = global), `threshold`, `window_minutes`, `for_minutes`,
+  `min_samples`, optional `webhook_url`; 409 on duplicate names, 422 for
+  unregistered services or an error-rate threshold above 1.
+* `AlertEvaluator`: deterministic `evaluate(now)` reusing the metrics SQL;
+  `alert_instances` move `pending → firing → resolved` with one open instance
+  per rule (partial unique index); pending that clears resolves silently.
+* `AlertScheduler`: asyncio loop in the API process (interval configurable,
+  off via `TRACELENS_ALERTING_ENABLED=false`), survives failures and counts
+  them; `POST /api/v1/alerts/evaluate` runs the same pass on demand.
+* Webhooks: JSON POST (`alert.firing` / `alert.resolved`, `X-TraceLens-Event`
+  header) from a `notifications` outbox with exponential backoff and a capped
+  attempt count; per-attempt status/error visible on `GET /api/v1/alerts/{id}`.
+* `GET /api/v1/incidents/timeline`: alert firings/resolutions and error events
+  merged newest-first for a service/environment/window, with summary counts
+  and a truncation flag.
+* Prometheus: evaluation/transition/notification counters and a firing gauge;
+  new `Alerting` row on the Grafana dashboard.
+* Tests: rule CRUD and validation; every state-machine path with a fixed clock
+  (breach, `for` hold, silent clear, min_samples, p95 rule, scope, disabled
+  rules); webhook payload/headers, retry schedule and permanent failure with a
+  mock transport; evaluate endpoint and metrics; timeline merge, filters,
+  edges, truncation; scheduler tick/stop behaviour against a dead database.
+* Not done (deliberately): a separate worker process. Several API replicas
+  would each evaluate and notify; run one replica or disable alerting on the
+  others until that lands.
 
-## M6 — Anomaly detection ⬜
+## M6 — Anomaly detection 🔜
 
 * Baseline per service/route from rolling windows (mean/stddev, EWMA);
   flag latency and error-rate spikes as `anomalies` with a score.

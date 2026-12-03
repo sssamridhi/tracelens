@@ -81,6 +81,30 @@ a span carry `trace_id`/`span_id`, so a log line can be jumped to its trace.
 The lifespan shuts the provider down (flushing the batch) before disposing the
 engine.
 
+**Alerting** — `AlertScheduler` (an asyncio task started by the lifespan when
+`TRACELENS_ALERTING_ENABLED`) ticks every
+`TRACELENS_ALERT_EVALUATION_INTERVAL_SECONDS` and runs, in a worker thread with
+its own session, `AlertEvaluator.evaluate()` then
+`WebhookNotifier.deliver_due()`. `POST /api/v1/alerts/evaluate` runs the same
+pair synchronously. Evaluation measures each enabled rule with the metrics
+repository over `[now - window, now)` and drives its single open
+`alert_instances` row:
+
+```
+(none) ──breach──▶ pending ──held ≥ for_minutes──▶ firing ──clear──▶ resolved (+ webhook)
+                     │ clear                         ▲
+                     ▼                               │ for_minutes = 0 → fires at once (+ webhook)
+                  resolved (fired_at NULL: never fired, no webhook)
+```
+
+A breach is `value > threshold` with at least `min_samples` events (or latency
+samples) in the window; with fewer, the rule is not evaluated, so a single
+error cannot fire a rate alert. Notifications are outbox rows committed with
+the transition; delivery POSTs the due ones and either marks them `delivered`,
+reschedules with exponential backoff, or marks them `failed` after
+`alert_webhook_max_attempts`. Retries therefore survive restarts and ride on
+the next tick.
+
 ## Key decisions
 
 | Decision | Choice | Why |
@@ -101,6 +125,8 @@ engine.
 | HTTP `route` label | Request path matched against the app's own OpenAPI route templates | Bounded cardinality (`/api/v1/events/{event_id}`, never raw ids) without depending on FastAPI routing internals. |
 | Grafana dashboard | Committed JSON, provisioned read-only; a test checks every PromQL query against the registry | The dashboard cannot silently drift from the instrumentation. |
 | Tracer provider | Per app instance on `app.state.tracing`, never installed globally; SQLAlchemy instrumented per engine with `EngineTracer` | Same reasoning as the registry: independent apps in one process, deterministic tests with an in-memory exporter. |
+| Alert evaluation | In-process asyncio loop, sync work in a worker thread, deterministic `evaluate(now)` | One deployable unit for this scale; the evaluator is a pure function of the clock so tests drive it with fixed times. Multiple API replicas would each evaluate (duplicate webhooks); a separate worker is the next step when that matters. |
+| Notification delivery | Database outbox with per-row backoff schedule, no in-process sleeping | Retries survive crashes, are visible via the API, and never block an evaluation pass. |
 | Trace context on events | `trace_id`/`span_id` columns; `traceparent` accepted on ingest and parsed, never stored verbatim | Producers can forward their W3C header unchanged; TraceLens stores the canonical ids and indexes `trace_id` for Tempo → events lookups. |
 
 ## Database schema
@@ -134,6 +160,55 @@ indexes
   ix_events_timestamp            (timestamp)               -- global timeline
   ix_events_correlation_id       (correlation_id) WHERE correlation_id IS NOT NULL
   ix_events_trace_id             (trace_id)       WHERE trace_id IS NOT NULL
+
+alert_rules (M5)
+  id              uuid          PK
+  name            varchar(100)  UNIQUE NOT NULL
+  description     text          NULL
+  enabled         boolean       NOT NULL DEFAULT true
+  metric          varchar(20)   NOT NULL CHECK IN (error_rate, p95_latency_ms)
+  threshold       double        NOT NULL CHECK >= 0
+  service_id      uuid          NULL FK → services.id ON DELETE RESTRICT   (NULL = every service)
+  environment     varchar(50)   NULL
+  route           varchar(255)  NULL
+  window_minutes  integer       NOT NULL CHECK 1..1440
+  for_minutes     integer       NOT NULL DEFAULT 0 CHECK 0..1440
+  min_samples     integer       NOT NULL DEFAULT 1 CHECK >= 1
+  webhook_url     varchar(2048) NULL
+  created_at, updated_at timestamptz NOT NULL
+
+alert_instances (M5)
+  id              uuid          PK
+  rule_id         uuid          NOT NULL FK → alert_rules.id ON DELETE CASCADE
+  state           varchar(10)   NOT NULL CHECK IN (pending, firing, resolved)
+  started_at      timestamptz   NOT NULL   condition first observed
+  fired_at        timestamptz   NULL
+  resolved_at     timestamptz   NULL
+  last_evaluated_at timestamptz NOT NULL
+  last_value      double        NULL
+  threshold       double        NOT NULL   snapshot of the rule's threshold
+  samples         integer       NOT NULL
+
+indexes
+  ix_alert_instances_rule_id_started_at (rule_id, started_at)
+  ix_alert_instances_started_at         (started_at)
+  uq_alert_instances_open_rule          (rule_id) UNIQUE WHERE state <> 'resolved'
+
+notifications (M5)  -- webhook outbox
+  id              uuid          PK
+  instance_id     uuid          NOT NULL FK → alert_instances.id ON DELETE CASCADE
+  kind            varchar(10)   NOT NULL CHECK IN (firing, resolved)
+  url             varchar(2048) NOT NULL
+  status          varchar(10)   NOT NULL DEFAULT pending CHECK IN (pending, delivered, failed)
+  attempts        integer       NOT NULL DEFAULT 0
+  next_attempt_at timestamptz   NOT NULL
+  response_status smallint      NULL
+  last_error      text          NULL
+  created_at      timestamptz   NOT NULL DEFAULT now()
+  delivered_at    timestamptz   NULL
+
+indexes
+  ix_notifications_pending (next_attempt_at) WHERE status = 'pending'
 ```
 
 Constraint and index names follow the convention in `db/base.py` so Alembic
@@ -160,12 +235,16 @@ dashboards become hot.
 | `tracelens_events_ingested_total` | counter | `service`, `environment`, `status_class`, `error` | events accepted by the ingest API; `error` uses the metrics-API definition |
 | `tracelens_event_latency_seconds` | histogram | `service`, `environment` | reported `latency_ms` of ingested events |
 | `tracelens_db_pool_connections` | gauge | `state` | SQLAlchemy pool `size`, `checked_in`, `checked_out`, `overflow` |
+| `tracelens_alert_evaluations_total` | counter | `outcome` | evaluation passes: `ok`, `error` |
+| `tracelens_alert_transitions_total` | counter | `to_state` | instance transitions into `pending`, `firing`, `resolved` |
+| `tracelens_alerts_firing` | gauge | | instances in `firing` after the last pass |
+| `tracelens_alert_notifications_total` | counter | `outcome` | webhook attempts: `delivered`, `retry`, `failed` |
 
 Prometheus scrapes `api:8000/metrics` every 15 s (`docker/prometheus/prometheus.yml`).
 Grafana is provisioned with that datasource and the `TraceLens overview`
 dashboard (`docker/grafana/`).
 
-## API surface (Milestones 1-4)
+## API surface (Milestones 1-5)
 
 | Method | Path | Purpose | Success |
 |---|---|---|---|
@@ -182,6 +261,15 @@ dashboard (`docker/grafana/`).
 | GET | `/api/v1/metrics/latency` | count, avg/min/max, p50/p95/p99 | 200 / 404 |
 | GET | `/api/v1/metrics/timeseries` | both metrics per bucket (`1m`,`5m`,`15m`,`1h`,`1d`) | 200 / 404 / 422 |
 | GET | `/api/v1/metrics/services` | per-service summary incl. idle services | 200 |
+| POST | `/api/v1/alert-rules` | Create an alert rule | 201 / 409 / 422 |
+| GET | `/api/v1/alert-rules` | List rules | 200 |
+| GET | `/api/v1/alert-rules/{id}` | Get one rule | 200 / 404 |
+| PATCH | `/api/v1/alert-rules/{id}` | Partial update (scope is immutable) | 200 / 404 / 422 |
+| DELETE | `/api/v1/alert-rules/{id}` | Delete rule and its alert history | 204 / 404 |
+| GET | `/api/v1/alerts` | List alert instances, newest first | 200 / 422 |
+| GET | `/api/v1/alerts/{id}` | One alert with its notification log | 200 / 404 |
+| POST | `/api/v1/alerts/evaluate` | Evaluate all rules now and deliver due webhooks | 200 |
+| GET | `/api/v1/incidents/timeline` | Alert transitions + error events in a window | 200 / 404 / 422 |
 
 Filters on `GET /api/v1/events`: `service`, `environment`, `level`,
 `status_code`, `status_class` (`1xx`..`5xx`), `route`, `method`,
@@ -193,8 +281,12 @@ Ingest payloads (`POST /api/v1/events`) accept, per event, optional `trace_id`
 
 Filters on `/api/v1/metrics/*`: `service` (404 if unregistered),
 `environment`, `route`, `from`, `to`; `timeseries` adds `bucket` and rejects
-windows that would exceed `TRACELENS_MAX_TIMESERIES_POINTS`. Interactive docs
-at `/docs`.
+windows that would exceed `TRACELENS_MAX_TIMESERIES_POINTS`.
+
+Filters on `GET /api/v1/alerts`: `rule_id`, `state`, `service`, `from`/`to`
+(on `started_at`), `limit`. On `GET /api/v1/incidents/timeline`: `service`
+(404 if unregistered; global rules are included), `environment`, `from`, `to`,
+`limit` (≤ `TRACELENS_MAX_TIMELINE_ITEMS`). Interactive docs at `/docs`.
 
 ## Repository layout
 
@@ -202,13 +294,14 @@ at `/docs`.
 src/tracelens/
   app.py            create_app() factory        main.py   ASGI entry point
   core/             config.py  logging.py  exceptions.py
-  api/              deps.py  errors.py  middleware.py  health.py  prometheus.py  v1/{router,services,events,metrics}.py
-  observability/    metrics.py (registry, collectors)  routes.py (route templates)
-  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  health.py
-  services/         registry.py  ingestion.py  queries.py  metrics.py
-  repositories/     services.py  events.py  metrics.py
-  db/               base.py  session.py  models/{service,event}.py
+  api/              deps.py  errors.py  middleware.py  health.py  prometheus.py
+                    v1/{router,services,events,metrics,alert_rules,alerts,incidents}.py
+  observability/    metrics.py (registry, collectors)  routes.py (route templates)  tracing.py
+  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  alerts.py  incidents.py  health.py
+  services/         registry.py  ingestion.py  queries.py  metrics.py  alerting.py  notifications.py  incidents.py  scheduler.py
+  repositories/     services.py  events.py  metrics.py  alerts.py
+  db/               base.py  session.py  models/{service,event,alert}.py
 alembic/            env.py + versions/          tests/   unit/  integration/  conftest.py
-docker/             prometheus/prometheus.yml  grafana/provisioning/  grafana/dashboards/
+docker/             prometheus/prometheus.yml  grafana/provisioning/  grafana/dashboards/  tempo/tempo.yml
 docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/
 ```

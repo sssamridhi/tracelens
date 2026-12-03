@@ -21,13 +21,13 @@ dependencies = [
   "opentelemetry-exporter-otlp-proto-http>=1.30,<2.0",
   "opentelemetry-instrumentation-fastapi>=0.51b0",
   "opentelemetry-instrumentation-sqlalchemy>=0.51b0",
+  "httpx2>=2.0",  # webhook notifications (also Starlette's test client)
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
   "pytest-cov>=5.0",
-  "httpx2>=2.0",  # Starlette >= 1.7 test client
   "ruff>=0.5",
   "mypy>=1.10",
   "pyyaml>=6.0",  # validates the Prometheus/Grafana provisioning files in tests

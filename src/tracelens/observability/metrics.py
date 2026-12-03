@@ -132,6 +132,36 @@ class Metrics:
             registry=reg,
         )
 
+        self.alert_evaluations = Counter(
+            "tracelens_alert_evaluations",
+            "Alert evaluation passes by outcome",
+            ["outcome"],
+            registry=reg,
+        )
+        for evaluation_outcome in ("ok", "error"):
+            self.alert_evaluations.labels(outcome=evaluation_outcome)
+        self.alert_transitions = Counter(
+            "tracelens_alert_transitions",
+            "Alert instance state transitions by destination state",
+            ["to_state"],
+            registry=reg,
+        )
+        for state in ("pending", "firing", "resolved"):
+            self.alert_transitions.labels(to_state=state)
+        self.alerts_firing = Gauge(
+            "tracelens_alerts_firing",
+            "Alert instances currently in the firing state (updated after each evaluation)",
+            registry=reg,
+        )
+        self.alert_notifications = Counter(
+            "tracelens_alert_notifications",
+            "Webhook delivery attempts by outcome",
+            ["outcome"],
+            registry=reg,
+        )
+        for delivery_outcome in ("delivered", "retry", "failed"):
+            self.alert_notifications.labels(outcome=delivery_outcome)
+
     def attach_engine(self, engine: Engine) -> None:
         self.registry.register(DbPoolCollector(engine))
 
@@ -161,6 +191,18 @@ class Metrics:
             self.event_latency.labels(service=service, environment=environment).observe(
                 latency_ms / 1000.0
             )
+
+    def record_alert_evaluation(self, outcome: str) -> None:
+        self.alert_evaluations.labels(outcome=outcome).inc()
+
+    def record_alert_transition(self, to_state: str) -> None:
+        self.alert_transitions.labels(to_state=to_state).inc()
+
+    def set_alerts_firing(self, count: int) -> None:
+        self.alerts_firing.set(count)
+
+    def record_notification(self, outcome: str) -> None:
+        self.alert_notifications.labels(outcome=outcome).inc()
 
     def render(self) -> bytes:
         return generate_latest(self.registry)

@@ -3,14 +3,15 @@
 A small, production-style observability platform. Applications send events/logs
 to TraceLens; it stores them in PostgreSQL, exposes a searchable API and
 computes reliability metrics (error rate, latency percentiles, time series),
-exports Prometheus metrics, ships a provisioned Grafana dashboard and can emit
-OpenTelemetry traces to Grafana Tempo, with health probes, structured logs and
-a migration-managed schema. Alerting and anomaly detection are on the
+exports Prometheus metrics, ships a provisioned Grafana dashboard, can emit
+OpenTelemetry traces to Grafana Tempo, and evaluates alert rules with webhook
+notifications and an incident timeline, with health probes, structured logs and
+a migration-managed schema. Anomaly detection and live streaming are on the
 [roadmap](docs/milestones.md).
 
 **Status:** Milestones 1 (foundation & ingestion), 2 (reliability metrics),
-3 (Prometheus & Grafana) and 4 (OpenTelemetry tracing) are complete. Everything
-below exists and is covered by tests.
+3 (Prometheus & Grafana), 4 (OpenTelemetry tracing) and 5 (alert rules &
+incidents) are complete. Everything below exists and is covered by tests.
 
 ## What works today
 
@@ -31,13 +32,28 @@ below exists and is covered by tests.
     (`1m`, `5m`, `15m`, `1h`, `1d`), aligned to the window start and gap-filled
   - `GET /api/v1/metrics/services`: per-service summary for a dashboard
     landing page, including services with no recent events
+- Alert rules: `POST/GET/PATCH/DELETE /api/v1/alert-rules`. A rule watches
+  `error_rate` (0..1) or `p95_latency_ms` over a sliding window, optionally scoped
+  to a service/environment/route, and fires when the value exceeds `threshold`
+  for `for_minutes` (needs at least `min_samples` events). Rules are evaluated
+  every `TRACELENS_ALERT_EVALUATION_INTERVAL_SECONDS` by a background loop in the
+  API process, and on demand with `POST /api/v1/alerts/evaluate`
+- Alert instances: `GET /api/v1/alerts` (filter by `rule_id`, `state`, `service`,
+  `from`, `to`) and `GET /api/v1/alerts/{id}` with the notification log. States:
+  `pending` → `firing` → `resolved`; one open instance per rule
+- Webhook notifications: rules with a `webhook_url` get a JSON POST when an
+  alert fires and when it resolves, through a database outbox with exponential
+  backoff retries (`TRACELENS_ALERT_WEBHOOK_MAX_ATTEMPTS`) and a per-attempt log
+- Incident timeline: `GET /api/v1/incidents/timeline?service=&from=&to=` merges
+  alert firings/resolutions with error events (5xx or ERROR/CRITICAL), newest
+  first, with a summary and truncation flag
 - `GET /metrics`: Prometheus exposition of the API's own request metrics, ingest
   outcomes, ingested-event counters by service/environment/status class/error,
   an event-latency histogram and DB pool gauges (families listed in
   [docs/architecture.md](docs/architecture.md#prometheus-metric-families))
 - Prometheus and Grafana in the Compose stack, with a provisioned datasource and
   the `TraceLens overview` dashboard (ingest rate, error rate, latency p50/p95/p99,
-  API request rate and duration, batch outcomes, DB pool)
+  API request rate and duration, batch outcomes, DB pool, alerting activity)
 - Opt-in OpenTelemetry tracing (`TRACELENS_OTEL_ENABLED=true`): a server span
   per API request named by route template (probes and `/metrics` excluded) with
   SQLAlchemy client spans for every statement, exported over OTLP/HTTP; log lines
@@ -108,7 +124,21 @@ curl -s 'localhost:8000/api/v1/metrics/latency?service=checkout-api&from=2026-09
 #  "p50_ms": 812.4, "p95_ms": 812.4, "p99_ms": 812.4}
 
 curl -s 'localhost:8000/api/v1/metrics/timeseries?bucket=1h&from=2026-09-26T00:00:00Z&to=2026-09-27T00:00:00Z'
+
+# Alert when checkout-api's 5-minute error rate exceeds 5% for 2 minutes (at least 20 events)
+curl -s -X POST localhost:8000/api/v1/alert-rules \
+  -H 'content-type: application/json' \
+  -d '{"name": "checkout 5xx", "metric": "error_rate", "threshold": 0.05, "service": "checkout-api",
+       "window_minutes": 5, "for_minutes": 2, "min_samples": 20,
+       "webhook_url": "https://hooks.example.com/tracelens"}'
+
+curl -s -X POST localhost:8000/api/v1/alerts/evaluate      # evaluate now instead of waiting a tick
+curl -s 'localhost:8000/api/v1/alerts?state=firing'
+curl -s 'localhost:8000/api/v1/incidents/timeline?service=checkout-api'
 ```
+
+Webhook payloads are `{"type": "alert.firing" | "alert.resolved", "alert": {...}, "rule": {...}, "sent_at": ...}`
+with an `X-TraceLens-Event` header; any 2xx response counts as delivered.
 
 Errors always look like:
 
@@ -134,6 +164,12 @@ All settings are environment variables prefixed with `TRACELENS_` (a local
 | `TRACELENS_MAX_TIMESERIES_POINTS` | `1000` | Largest number of buckets a `timeseries` call may return |
 | `TRACELENS_DB_POOL_SIZE` / `_DB_MAX_OVERFLOW` | `5` / `10` | Connection pool |
 | `TRACELENS_DB_ECHO` | `false` | Log SQL statements |
+| `TRACELENS_ALERTING_ENABLED` | `true` | Run the alert evaluation loop inside the API process |
+| `TRACELENS_ALERT_EVALUATION_INTERVAL_SECONDS` | `30` | Seconds between evaluation passes (`1`..`3600`) |
+| `TRACELENS_ALERT_WEBHOOK_TIMEOUT_SECONDS` | `5` | Per-request webhook timeout |
+| `TRACELENS_ALERT_WEBHOOK_MAX_ATTEMPTS` | `3` | Delivery attempts before a notification is marked `failed` |
+| `TRACELENS_ALERT_WEBHOOK_BACKOFF_SECONDS` | `30` | Base retry delay; doubles each attempt (retries ride on evaluation ticks) |
+| `TRACELENS_MAX_TIMELINE_ITEMS` | `500` | Largest incident-timeline page |
 | `TRACELENS_OTEL_ENABLED` | `false` | Emit OpenTelemetry traces (requires an endpoint or console export) |
 | `TRACELENS_OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP/HTTP traces URL, e.g. `http://tempo:4318/v1/traces` |
 | `TRACELENS_OTEL_SERVICE_NAME` | `tracelens` | `service.name` resource attribute |
@@ -186,6 +222,5 @@ docs/            architecture.md  milestones.md
 
 ## Roadmap
 
-See [docs/milestones.md](docs/milestones.md): alert rules &
-incidents → anomaly detection → live streaming & retention → hardening &
-deployment.
+See [docs/milestones.md](docs/milestones.md): anomaly detection → live
+streaming & retention → hardening & deployment.

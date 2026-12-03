@@ -11,6 +11,7 @@ from sqlalchemy import bindparam, select, tuple_
 from sqlalchemy.orm import Session, contains_eager
 
 from tracelens.db.models import Event, Service
+from tracelens.repositories.metrics import IS_ERROR
 from tracelens.schemas.pagination import Cursor
 
 
@@ -31,6 +32,7 @@ class EventSearch:
     to_ts: datetime | None = None
     cursor: Cursor | None = None
     limit: int = 100
+    errors_only: bool = False  # status >= 500 or level ERROR/CRITICAL (see IS_ERROR)
 
 
 class EventRepository:
@@ -75,6 +77,8 @@ class EventRepository:
             stmt = stmt.where(Event.timestamp >= criteria.from_ts)
         if criteria.to_ts is not None:
             stmt = stmt.where(Event.timestamp < criteria.to_ts)
+        if criteria.errors_only:
+            stmt = stmt.where(IS_ERROR)
         if criteria.cursor is not None:
             # Row-value comparison matches the ORDER BY below, so PostgreSQL can
             # continue the scan from the cursor position using the index.

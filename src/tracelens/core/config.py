@@ -61,6 +61,18 @@ class Settings(BaseSettings):
     default_metrics_window_minutes: int = Field(60, ge=1, le=60 * 24 * 90)
     max_timeseries_points: int = Field(1000, ge=1, le=100_000)
 
+    # Alerting
+    alerting_enabled: bool = Field(
+        True, description="Run the background alert evaluation loop inside the API process."
+    )
+    alert_evaluation_interval_seconds: int = Field(30, ge=1, le=3600)
+    alert_webhook_timeout_seconds: float = Field(5.0, gt=0, le=60)
+    alert_webhook_max_attempts: int = Field(3, ge=1, le=10)
+    alert_webhook_backoff_seconds: float = Field(
+        30.0, ge=0, description="Base delay before retrying a failed webhook; doubles per attempt."
+    )
+    max_timeline_items: int = Field(500, ge=1, le=10_000)
+
     # OpenTelemetry tracing (off unless explicitly enabled)
     otel_enabled: bool = False
     otel_service_name: str | None = Field(
