@@ -19,7 +19,7 @@ from tracelens.schemas.common import ErrorDetail, ErrorResponse
 
 log = logging.getLogger(__name__)
 
-_HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
+_HTTP_CODES = {404: "not_found", 405: "method_not_allowed", 413: "payload_too_large"}
 
 
 def error_response(
@@ -42,7 +42,9 @@ def register_error_handlers(app: FastAPI) -> None:
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
         if exc.status_code >= 500:
             log.error("application error", extra={"code": exc.code, "path": request.url.path})
-        return error_response(exc.status_code, exc.code, exc.message, exc.details)
+        return error_response(
+            exc.status_code, exc.code, exc.message, exc.details, headers=exc.headers
+        )
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(
@@ -58,4 +60,6 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         code = _HTTP_CODES.get(exc.status_code, "http_error")
-        return error_response(exc.status_code, code, str(exc.detail), headers=exc.headers)
+        # Subclasses (e.g. the body-size limit) may carry structured details.
+        details = getattr(exc, "details", None)
+        return error_response(exc.status_code, code, str(exc.detail), details, headers=exc.headers)

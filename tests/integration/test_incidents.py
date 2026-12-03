@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from tracelens.services.alerting import AlertEvaluator
 
-T0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)  # fixed, far from the wall clock
 
 
 def iso(moment: datetime) -> str:
@@ -103,7 +103,7 @@ def test_timeline_merges_alerts_and_error_events_newest_first(seeded: TestClient
         "alerts_fired": 2, "alerts_resolved": 2, "error_events": 4, "anomalies": 0
     }  # fmt: skip
     assert body["truncated"] is False
-    assert body["window"]["start"].startswith("2026-12-03T11:50:00")
+    assert body["window"]["start"].startswith("2026-06-01T11:50:00")
     times = [item["at"] for item in body["items"]]
     assert times == sorted(times, reverse=True)
 

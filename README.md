@@ -6,15 +6,18 @@ computes reliability metrics (error rate, latency percentiles, time series),
 exports Prometheus metrics, ships a provisioned Grafana dashboard, can emit
 OpenTelemetry traces to Grafana Tempo, evaluates alert rules with webhook
 notifications and an incident timeline, and flags statistical anomalies in
-error rate and latency, streams events live over WebSocket, and enforces
-retention policies, with health probes, structured logs and a
-migration-managed schema. Hardening and deployment are on the
-[roadmap](docs/milestones.md).
+error rate and latency, streams events live over WebSocket, enforces
+retention policies, and is hardened for deployment: per-service ingest API
+keys, an admin token, rate and body-size limits, a leader-elected scheduler,
+production Compose/ECS definitions, RDS tuning, backups and a runbook. Health
+probes, structured logs and a migration-managed schema throughout.
 
-**Status:** Milestones 1 (foundation & ingestion), 2 (reliability metrics),
-3 (Prometheus & Grafana), 4 (OpenTelemetry tracing), 5 (alert rules &
-incidents), 6 (anomaly detection) and 7 (live streaming & retention) are
-complete. Everything below exists and is covered by tests.
+**Status:** all eight milestones in [docs/milestones.md](docs/milestones.md)
+are complete (foundation & ingestion, reliability metrics, Prometheus &
+Grafana, OpenTelemetry tracing, alert rules & incidents, anomaly detection,
+live streaming & retention, hardening & deployment). Everything below exists
+and is covered by tests. What was *not* possible to verify while building
+(live Docker/AWS deployment) is called out where it matters.
 
 ## What works today
 
@@ -84,6 +87,26 @@ complete. Everything below exists and is covered by tests.
 - `GET /health` (liveness) and `GET /ready` (readiness, checks PostgreSQL)
 - JSON or console structured logs, one access line per request, `X-Request-ID`
   on every response, and a single JSON error envelope for all non-2xx responses
+- Security: per-service ingest API keys (`POST /api/v1/services/{name}/api-keys`,
+  shown once, SHA-256 hashed at rest, revocable, `last_used_at`) presented as
+  `X-API-Key`; a key may only ingest its own service's events (403 otherwise).
+  Keys are required when `TRACELENS_INGEST_AUTH_REQUIRED` is on (the production
+  default) and always validated when presented. The management API (everything
+  else under `/api/v1`, including the WebSocket stream) takes
+  `Authorization: Bearer $TRACELENS_ADMIN_TOKEN`; production refuses to start
+  without that token
+- Limits: token-bucket rate limiting of ingest per key / client IP
+  (`TRACELENS_INGEST_RATE_LIMIT_PER_MINUTE`, 429 + `Retry-After`), request body
+  cap (`TRACELENS_MAX_REQUEST_BODY_BYTES`, 413 for declared and streamed bodies),
+  PostgreSQL `statement_timeout` on every connection, `nosniff`/`no-store` headers
+- Scheduler leader election: each tick takes a PostgreSQL advisory lock, so any
+  number of replicas can run the background jobs without duplicate evaluations
+  or webhooks
+- Deployment: `deploy/compose.prod.yml` (migrate → api ×2 + worker + Redis +
+  nginx), ECS Fargate task definitions, RDS parameter group and creation
+  commands, backup/restore scripts, [docs/runbook.md](docs/runbook.md) and
+  measured ingest capacity in [docs/capacity.md](docs/capacity.md). See
+  [Deploying to production](#deploying-to-production)
 - Alembic migrations, Docker Compose stack, GitHub Actions CI
 
 Design and schema details: [docs/architecture.md](docs/architecture.md).
@@ -201,7 +224,13 @@ All settings are environment variables prefixed with `TRACELENS_` (a local
 | `TRACELENS_DEFAULT_METRICS_WINDOW_MINUTES` | `60` | Metrics window when `from`/`to` are omitted |
 | `TRACELENS_MAX_TIMESERIES_POINTS` | `1000` | Largest number of buckets a `timeseries` call may return |
 | `TRACELENS_DB_POOL_SIZE` / `_DB_MAX_OVERFLOW` | `5` / `10` | Connection pool |
+| `TRACELENS_DB_POOL_TIMEOUT_SECONDS` | `30` | Wait for a pooled connection before failing |
+| `TRACELENS_DB_STATEMENT_TIMEOUT_MS` | `30000` | PostgreSQL `statement_timeout` per connection; `0` = unlimited |
 | `TRACELENS_DB_ECHO` | `false` | Log SQL statements |
+| `TRACELENS_ADMIN_TOKEN` | — | Bearer token for the management API (≥ 16 chars); **required in production** |
+| `TRACELENS_INGEST_AUTH_REQUIRED` | `true` in production, else `false` | Require `X-API-Key` on ingest; a presented key is always validated |
+| `TRACELENS_INGEST_RATE_LIMIT_PER_MINUTE` | `0` | Events/minute per API key (per client IP without one), per API process; `0` = unlimited |
+| `TRACELENS_MAX_REQUEST_BODY_BYTES` | `5242880` | Larger request bodies get 413 |
 | `TRACELENS_ALERTING_ENABLED` | `true` | Run the alert evaluation loop inside the API process |
 | `TRACELENS_ALERT_EVALUATION_INTERVAL_SECONDS` | `30` | Seconds between evaluation passes (`1`..`3600`) |
 | `TRACELENS_ALERT_WEBHOOK_TIMEOUT_SECONDS` | `5` | Per-request webhook timeout |
@@ -268,9 +297,45 @@ src/tracelens/   api/ (HTTP)  services/ (use-cases)  repositories/ (SQL)  db/ (m
 alembic/         migration environment and versions
 docker/          Prometheus config, Grafana provisioning and dashboards, Tempo config
 tests/           unit/ (no DB)  integration/ (PostgreSQL)  conftest.py
-docs/            architecture.md  milestones.md  retention.md
+deploy/          compose.prod.yml  nginx/  ecs/ (Fargate task definitions)  rds/ (parameter group)  scripts/ (backup, restore)
+scripts/         loadtest.py (ingest load generator)
+docs/            architecture.md  milestones.md  retention.md  runbook.md  capacity.md
 ```
+
+## Deploying to production
+
+`deploy/` holds a production-shaped deployment. It differs from the development
+`docker-compose.yml` in the ways that matter: no default credentials
+(`TRACELENS_DATABASE_URL`, `TRACELENS_ADMIN_TOKEN` and the image tag are
+required variables), PostgreSQL is external (RDS, or the opt-in `bundled-db`
+profile), migrations run once before the API starts, scheduled jobs run in one
+`worker` container, two stateless `api` replicas sit behind nginx (WebSocket
+upgrade, `/metrics` restricted to private networks), containers are read-only
+with CPU/memory limits and log rotation.
+
+```bash
+export TRACELENS_IMAGE=ghcr.io/you/tracelens:1.0.0
+export TRACELENS_DATABASE_URL='postgresql+psycopg://user:pass@db-host:5432/tracelens?sslmode=require'
+export TRACELENS_ADMIN_TOKEN="$(openssl rand -base64 32)"
+docker compose -f deploy/compose.prod.yml config -q   # validate
+docker compose -f deploy/compose.prod.yml up -d
+```
+
+- ECS Fargate: [deploy/ecs/README.md](deploy/ecs/README.md) (api/worker/migrate
+  task definitions, release and rollback commands, ALB and autoscaling notes)
+- RDS: [deploy/rds/README.md](deploy/rds/README.md) (parameter group, instance
+  creation with backups/encryption/Multi-AZ, backup strategy)
+- Operations: [docs/runbook.md](docs/runbook.md); capacity: [docs/capacity.md](docs/capacity.md)
+
+**Honesty note.** These files are validated by the test suite (valid YAML/JSON,
+every `TRACELENS_*` variable is a real setting, secrets are required not
+defaulted, health checks and limits present, shell scripts parse) and mirror the
+development stack, but they have not been deployed to a real Docker host or AWS
+account from this repository: neither was available while it was built. Treat
+the first deployment as a verification step, not a formality.
 
 ## Roadmap
 
-See [docs/milestones.md](docs/milestones.md): hardening & deployment.
+All planned milestones are complete; see [docs/milestones.md](docs/milestones.md)
+for what each one deliberately left out (per-process rate limiting, no table
+partitioning yet, seasonality-naive anomaly baselines) as candidates for later work.

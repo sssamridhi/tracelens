@@ -13,10 +13,12 @@ from opentelemetry.sdk.trace.export import SpanExporter
 from tracelens import __version__
 from tracelens.api import health, prometheus
 from tracelens.api.errors import register_error_handlers
+from tracelens.api.limits import BodySizeLimitMiddleware
 from tracelens.api.middleware import RequestContextMiddleware
 from tracelens.api.v1.router import router as v1_router
 from tracelens.core.config import Settings, get_settings
 from tracelens.core.logging import configure_logging
+from tracelens.core.ratelimit import TokenBucketLimiter
 from tracelens.db.session import build_engine, build_session_factory
 from tracelens.observability.metrics import Metrics
 from tracelens.observability.routes import RouteTemplates
@@ -38,6 +40,8 @@ them through a searchable API.
 * **anomalies** - statistical spikes in error rate / latency per service
 * **stream** - live WebSocket feed of ingested events (`/api/v1/events/stream`)
 * **retention** - per-scope retention policies and a scheduled purge
+* **api-keys** - per-service ingest keys (`X-API-Key`); the management API takes a
+  bearer admin token
 * **health** - liveness (`/health`) and readiness (`/ready`) probes
 * **observability** - Prometheus exposition at `/metrics`; OpenTelemetry traces (opt-in)
 """
@@ -106,6 +110,7 @@ def create_app(
     app.state.metrics = metrics
     app.state.webhook_transport = webhook_transport
     app.state.broadcaster = broadcaster
+    app.state.rate_limiter = TokenBucketLimiter(settings.ingest_rate_limit_per_minute)
     app.state.scheduler = BackgroundScheduler(
         session_factory, settings, metrics, transport=webhook_transport
     )
@@ -115,6 +120,11 @@ def create_app(
     app.include_router(prometheus.router)
     app.include_router(v1_router, prefix="/api/v1")
 
+    # Innermost: rejects oversized bodies inside the request context (so 413s are
+    # logged and counted like any other response).
+    app.add_middleware(
+        BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes, metrics=metrics
+    )
     # After the routes are registered so the route-template table is complete.
     app.add_middleware(
         RequestContextMiddleware, metrics=metrics, route_templates=RouteTemplates.from_app(app)

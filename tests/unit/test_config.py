@@ -37,6 +37,7 @@ def test_settings_read_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("TRACELENS_LOG_LEVEL", "debug")
     monkeypatch.setenv("TRACELENS_ENV", "production")
     monkeypatch.setenv("TRACELENS_MAX_BATCH_SIZE", "25")
+    monkeypatch.setenv("TRACELENS_ADMIN_TOKEN", "env-admin-token-0123456789")
 
     settings = Settings(_env_file=None)
 
@@ -44,6 +45,8 @@ def test_settings_read_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings.env is Environment.production
     assert settings.is_production
     assert settings.max_batch_size == 25
+    assert settings.admin_token is not None
+    assert settings.admin_token.get_secret_value() == "env-admin-token-0123456789"
 
 
 def test_invalid_log_level_is_rejected() -> None:
@@ -54,3 +57,25 @@ def test_invalid_log_level_is_rejected() -> None:
 def test_default_page_size_cannot_exceed_max() -> None:
     with pytest.raises(ValidationError, match="default_page_size"):
         make_settings(default_page_size=500, max_page_size=100)
+
+
+def test_production_requires_an_admin_token() -> None:
+    with pytest.raises(ValidationError, match="TRACELENS_ADMIN_TOKEN is required"):
+        make_settings(env="production")
+    settings = make_settings(env="production", admin_token="x" * 32)
+    assert settings.admin_token is not None
+    assert settings.admin_token.get_secret_value() == "x" * 32
+    assert "x" * 32 not in repr(settings)  # SecretStr never prints
+
+
+def test_short_admin_token_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="at least 16 characters"):
+        make_settings(admin_token="too-short")
+
+
+def test_ingest_auth_defaults_follow_the_environment() -> None:
+    dev = make_settings()
+    prod = make_settings(env="production", admin_token="x" * 16)
+    assert dev.ingest_auth_enforced is False
+    assert prod.ingest_auth_enforced is True
+    assert make_settings(ingest_auth_required=True).ingest_auth_enforced is True

@@ -10,7 +10,7 @@ from tracelens.repositories.metrics import BucketRow
 from tracelens.schemas.anomalies import AnomalyMetric
 from tracelens.services.anomalies import STDDEV_FLOOR, Baseline, align_down, compute_baseline
 
-T0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)  # fixed, far from the wall clock
 STEP = timedelta(minutes=5)
 
 

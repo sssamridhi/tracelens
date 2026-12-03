@@ -8,7 +8,8 @@ from uuid import UUID, uuid4
 from sqlalchemy.orm import Session
 
 from tracelens.core.config import Settings
-from tracelens.core.exceptions import UnprocessableError
+from tracelens.core.exceptions import ForbiddenError, RateLimitedError, UnprocessableError
+from tracelens.core.ratelimit import TokenBucketLimiter
 from tracelens.db.models import Event
 from tracelens.observability.metrics import IngestOutcome, Metrics
 from tracelens.repositories.events import EventRepository
@@ -18,6 +19,24 @@ from tracelens.services.queries import to_event_out
 from tracelens.streaming.broadcaster import Broadcaster
 
 log = logging.getLogger(__name__)
+
+
+def check_rate_limit(
+    limiter: TokenBucketLimiter, metrics: Metrics, rate_key: str, events: int
+) -> None:
+    """Spend ``events`` tokens from the caller's bucket or raise 429 with ``Retry-After``."""
+    decision = limiter.try_acquire(rate_key, max(1, events))
+    if not decision.allowed:
+        metrics.record_batch(IngestOutcome.rejected_rate_limited)
+        raise RateLimitedError(
+            "Ingest rate limit exceeded",
+            retry_after=decision.retry_after,
+            details={
+                "limit_events_per_minute": limiter.per_minute,
+                "batch_events": events,
+                "retry_after_seconds": round(decision.retry_after, 3),
+            },
+        )
 
 
 class IngestionService:
@@ -35,9 +54,22 @@ class IngestionService:
         self._services = ServiceRepository(session)
         self._events = EventRepository(session)
 
-    def ingest(self, batch: EventBatchIn) -> list[UUID]:
-        """Persist a batch atomically. Either every event is stored or none is."""
+    def ingest(self, batch: EventBatchIn, *, allowed_service: str | None = None) -> list[UUID]:
+        """Persist a batch atomically. Either every event is stored or none is.
+
+        ``allowed_service`` is the service the caller's API key was issued for; every
+        event in the batch must belong to it. ``None`` means an anonymous caller
+        (only possible when ingest authentication is not enforced).
+        """
         received = len(batch.events)
+        if allowed_service is not None:
+            foreign = sorted({e.service for e in batch.events if e.service != allowed_service})
+            if foreign:
+                self._metrics.record_batch(IngestOutcome.rejected_forbidden)
+                raise ForbiddenError(
+                    f"This API key may only ingest events for service '{allowed_service}'",
+                    details={"allowed_service": allowed_service, "rejected_services": foreign},
+                )
         max_size = self._settings.max_batch_size
         if received > max_size:
             self._metrics.record_batch(IngestOutcome.rejected_too_large)

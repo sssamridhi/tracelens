@@ -51,6 +51,9 @@ class IngestOutcome(str, Enum):
     accepted = "accepted"
     rejected_unknown_service = "rejected_unknown_service"
     rejected_too_large = "rejected_too_large"
+    rejected_unauthenticated = "rejected_unauthenticated"
+    rejected_forbidden = "rejected_forbidden"  # key belongs to another service
+    rejected_rate_limited = "rejected_rate_limited"
 
 
 def is_error(status_code: int | None, level: str) -> bool:
@@ -207,6 +210,19 @@ class Metrics:
             "Events deleted by retention purges",
             registry=reg,
         )
+        self.requests_too_large = Counter(
+            "tracelens_requests_too_large",
+            "Requests rejected with 413 by the body size limit",
+            registry=reg,
+        )
+        self.scheduler_ticks = Counter(
+            "tracelens_scheduler_ticks",
+            "Background scheduler ticks by outcome (skipped = another replica holds the lock)",
+            ["outcome"],
+            registry=reg,
+        )
+        for tick_outcome in ("ok", "skipped", "error"):
+            self.scheduler_ticks.labels(outcome=tick_outcome)
 
     def attach_engine(self, engine: Engine) -> None:
         self.registry.register(DbPoolCollector(engine))
@@ -266,6 +282,12 @@ class Metrics:
         self.retention_purges.labels(outcome=outcome).inc()
         if deleted:
             self.retention_deleted.inc(deleted)
+
+    def record_body_rejected(self) -> None:
+        self.requests_too_large.inc()
+
+    def record_scheduler_tick(self, outcome: str) -> None:
+        self.scheduler_ticks.labels(outcome=outcome).inc()
 
     def render(self) -> bytes:
         return generate_latest(self.registry)

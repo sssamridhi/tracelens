@@ -14,7 +14,7 @@ from tracelens.services.alerting import AlertEvaluator
 from tracelens.services.anomalies import AnomalyDetector
 
 # Bucket boundary (12:00); the bucket under test is 11:55-12:00, baseline 11:25-11:55.
-T0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)  # fixed, far from the wall clock
 STEP = timedelta(minutes=5)
 
 
@@ -190,7 +190,7 @@ def test_timeline_shows_anomalies(client: TestClient, detector: AnomalyDetector)
     anomalies = [i for i in body["items"] if i["type"] == "anomaly"]
     assert len(anomalies) == 2
     assert {a["anomaly"]["metric"] for a in anomalies} == {"error_rate", "p95_latency_ms"}
-    assert all(a["at"].startswith("2026-12-03T11:55:00") for a in anomalies)
+    assert all(a["at"].startswith("2026-06-01T11:55:00") for a in anomalies)
     assert body["summary"]["anomalies"] == 2
     everything = client.get("/api/v1/incidents/timeline", params=window).json()
     assert everything["summary"]["anomalies"] == 4

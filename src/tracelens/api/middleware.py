@@ -9,6 +9,8 @@
   matched route template as the ``route`` label.
 * Enriches the active OpenTelemetry span (if tracing is enabled) with the
   route template and request id.
+* Adds the defensive ``X-Content-Type-Options: nosniff`` and ``Cache-Control:
+  no-store`` headers to every response.
 * Converts any unhandled exception into the 500 error envelope. This has to
   happen here rather than in a FastAPI ``Exception`` handler: Starlette runs
   those in its outermost middleware, after this one has already unwound, so the
@@ -86,7 +88,10 @@ class RequestContextMiddleware:
             if message["type"] == "http.response.start":
                 status_code = message["status"]
                 response_started = True
-                MutableHeaders(scope=message).append(REQUEST_ID_HEADER, request_id)
+                headers = MutableHeaders(scope=message)
+                headers.append(REQUEST_ID_HEADER, request_id)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("Cache-Control", "no-store")
             await send(message)
 
         try:

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
+from tracelens.api.auth import AdminDep
 from tracelens.api.v1 import (
     alert_rules,
     alerts,
     anomalies,
+    api_keys,
     events,
     incidents,
     metrics,
@@ -14,11 +16,17 @@ from tracelens.api.v1 import (
 )
 
 router = APIRouter()
-router.include_router(services.router)
+# Ingest (and the WebSocket stream) authenticate on their own; everything else is the
+# management API and requires the admin token whenever one is configured.
 router.include_router(events.router)
-router.include_router(metrics.router)
-router.include_router(alert_rules.router)
-router.include_router(alerts.router)
-router.include_router(incidents.router)
-router.include_router(anomalies.router)
-router.include_router(retention.router)
+for managed in (
+    services.router,
+    api_keys.router,
+    metrics.router,
+    alert_rules.router,
+    alerts.router,
+    incidents.router,
+    anomalies.router,
+    retention.router,
+):
+    router.include_router(managed, dependencies=[AdminDep])

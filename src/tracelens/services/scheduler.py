@@ -4,9 +4,13 @@ One asyncio task ticks every ``alert_evaluation_interval_seconds``; each tick
 runs, in a worker thread with its own session: anomaly detection, alert
 evaluation, webhook delivery and (every ``retention_purge_interval_minutes``)
 the retention purge. Each job is switched by its own setting. Failures are
-logged and counted; the loop keeps going. A separate worker process is a later
-step; this is deliberately the simplest thing that is correct for a single API
-instance.
+logged and counted; the loop keeps going.
+
+Several replicas (or uvicorn workers) may run with the jobs enabled: each tick
+first takes a PostgreSQL session-level advisory lock on a dedicated connection
+and skips the tick if another process holds it, so rules are evaluated and
+webhooks delivered exactly once per interval cluster-wide. The lock is released
+at the end of the tick (and by PostgreSQL if the process dies).
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import logging
 import time
 
 import httpx2
+from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from tracelens.core.config import Settings
@@ -27,6 +32,9 @@ from tracelens.services.notifications import WebhookNotifier
 from tracelens.services.retention import RetentionPurger
 
 log = logging.getLogger(__name__)
+
+# Arbitrary but fixed application-wide key for pg_try_advisory_lock.
+SCHEDULER_LOCK_KEY = 0x7472_6C6E  # "trln"
 
 
 def run_alerting_tick(
@@ -63,8 +71,15 @@ class BackgroundScheduler:
         self._task: asyncio.Task[None] | None = None
         self._last_purge: float | None = None
         self.ticks = 0
+        self.skipped = 0
         self.errors = 0
         self.purges = 0
+
+    @property
+    def _engine(self) -> Engine:
+        bind = self._session_factory.kw["bind"]
+        assert isinstance(bind, Engine)
+        return bind
 
     @property
     def enabled(self) -> bool:
@@ -103,6 +118,31 @@ class BackgroundScheduler:
         return self._last_purge is None or time.monotonic() - self._last_purge >= interval
 
     def _tick(self) -> None:
+        try:
+            with self._engine.connect() as lock_conn:
+                locked = lock_conn.execute(
+                    text("SELECT pg_try_advisory_lock(:key)"), {"key": SCHEDULER_LOCK_KEY}
+                ).scalar()
+                if not locked:
+                    self.skipped += 1
+                    self._metrics.record_scheduler_tick("skipped")
+                    log.debug("scheduler tick skipped: lock held by another process")
+                    return
+                try:
+                    self._run_jobs()
+                finally:
+                    lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:key)"), {"key": SCHEDULER_LOCK_KEY}
+                    )
+            self._metrics.record_scheduler_tick("ok")
+        except Exception:
+            self.errors += 1
+            self._metrics.record_scheduler_tick("error")
+            log.exception("scheduler tick failed")
+        finally:
+            self.ticks += 1
+
+    def _run_jobs(self) -> None:
         session = self._session_factory()
         try:
             if self._settings.alerting_enabled:
@@ -111,9 +151,5 @@ class BackgroundScheduler:
                 self._last_purge = time.monotonic()
                 run_retention_tick(session, self._settings, self._metrics)
                 self.purges += 1
-        except Exception:
-            self.errors += 1
-            log.exception("scheduler tick failed")
         finally:
             session.close()
-            self.ticks += 1

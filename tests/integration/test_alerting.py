@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from tracelens.services.alerting import AlertEvaluator
 from tracelens.services.notifications import EVENT_HEADER, WebhookNotifier
 
-T0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)  # fixed, far from the wall clock
 HOOK = "https://hooks.example.com/tracelens"
 
 

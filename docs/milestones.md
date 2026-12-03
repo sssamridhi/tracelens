@@ -146,8 +146,25 @@ bucket alignment/gap filling and filter behaviour on a real PostgreSQL.
 * Not done: the Redis path has not been run against a real Redis server here
   (Docker unavailable); CI builds the Compose file but does not start it.
 
-## M8 — Hardening & deployment 🔜
+## M8 — Hardening & deployment ✅
 
-* Per-service API keys for ingestion, rate limiting, request size limits.
-* Production Compose/ECS task definitions, RDS parameters, backups, runbook.
-* Load test of the ingest path and documented capacity numbers.
+* Per-service ingest API keys (`X-API-Key`, SHA-256 hashed at rest, shown once, revocable,
+  `last_used_at`), bound to their service: a batch with another service's events is a 403.
+  Required by default in production, optional (but always validated) elsewhere.
+* Admin bearer token (`TRACELENS_ADMIN_TOKEN`) for the management API and the WebSocket
+  stream; mandatory in production, where the app refuses to start without it.
+* Token-bucket rate limiting of ingest per key / client IP (429 with `Retry-After`), request
+  body size limit (413, both declared and streamed bodies), `nosniff` / `no-store` headers,
+  PostgreSQL `statement_timeout` on every connection, pool checkout timeout.
+* Scheduler leader election with a PostgreSQL advisory lock so several replicas/workers can run
+  the jobs enabled without double evaluation or double webhooks.
+* `deploy/compose.prod.yml` (migrate -> api x2 + worker + redis + nginx, required secrets,
+  read-only containers, limits, log rotation), ECS Fargate task definitions for api/worker/migrate
+  with Secrets Manager/SSM references, RDS parameter group and creation commands, backup/restore
+  scripts, `docs/runbook.md`.
+* Ingest load test (`scripts/loadtest.py`) with measured numbers in `docs/capacity.md`.
+
+Not done / honest limits: the rate limiter is per process (N replicas = N x the limit per
+client); the Compose and ECS files are structurally tested but were not deployed from this
+repository (no Docker or AWS available while building); capacity numbers come from a laptop
+running PostgreSQL on the same machine, so they are a lower bound, not a sizing guarantee.

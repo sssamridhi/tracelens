@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
@@ -44,7 +44,38 @@ class Settings(BaseSettings):
     )
     db_pool_size: int = Field(5, ge=1, le=100)
     db_max_overflow: int = Field(10, ge=0, le=100)
+    db_pool_timeout_seconds: int = Field(
+        30, ge=1, le=300, description="Seconds to wait for a pooled connection before failing."
+    )
+    db_statement_timeout_ms: int = Field(
+        30_000,
+        ge=0,
+        le=3_600_000,
+        description="PostgreSQL statement_timeout for every API connection; 0 = unlimited.",
+    )
     db_echo: bool = False
+
+    # Security
+    admin_token: SecretStr | None = Field(
+        None,
+        description="Bearer token for the management API (every /api/v1 route except ingest). "
+        "Required in production.",
+    )
+    ingest_auth_required: bool | None = Field(
+        None,
+        description="Require X-API-Key on POST /api/v1/events. Defaults to true in production, "
+        "false otherwise; a presented key is always validated.",
+    )
+    ingest_rate_limit_per_minute: int = Field(
+        0,
+        ge=0,
+        le=10_000_000,
+        description="Events per minute accepted per API key (per client IP without a key); "
+        "0 = unlimited. Enforced per API process.",
+    )
+    max_request_body_bytes: int = Field(
+        5 * 1024 * 1024, ge=1024, le=256 * 1024 * 1024, description="Requests above this are 413."
+    )
 
     # Logging
     log_level: str = "INFO"
@@ -155,6 +186,22 @@ class Settings(BaseSettings):
             raise ValueError("anomaly_min_baseline_buckets cannot exceed anomaly_baseline_buckets")
         return self
 
+    @field_validator("admin_token")
+    @classmethod
+    def _check_admin_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and len(value.get_secret_value()) < 16:
+            raise ValueError("admin_token must be at least 16 characters")
+        return value
+
+    @model_validator(mode="after")
+    def _check_production_auth(self) -> Settings:
+        if self.is_production and self.admin_token is None:
+            raise ValueError(
+                "TRACELENS_ADMIN_TOKEN is required when TRACELENS_ENV=production: without it "
+                "anyone who can reach the API could mint ingest keys and change alert rules"
+            )
+        return self
+
     @model_validator(mode="after")
     def _check_tracing(self) -> Settings:
         if self.otel_enabled and not (self.otel_exporter_otlp_endpoint or self.otel_console_export):
@@ -170,6 +217,12 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.env is Environment.production
+
+    @property
+    def ingest_auth_enforced(self) -> bool:
+        if self.ingest_auth_required is None:
+            return self.is_production
+        return self.ingest_auth_required
 
 
 def get_settings() -> Settings:

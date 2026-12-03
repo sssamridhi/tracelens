@@ -1,0 +1,140 @@
+{
+  "family": "tracelens-worker",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "networkMode": "awsvpc",
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/tracelens-task-execution",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/tracelens-task",
+  "containerDefinitions": [
+    {
+      "name": "worker",
+      "image": "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/tracelens:TAG",
+      "essential": true,
+      "command": [
+        "uvicorn",
+        "tracelens.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000"
+      ],
+      "portMappings": [
+        {
+          "containerPort": 8000,
+          "protocol": "tcp",
+          "name": "http"
+        }
+      ],
+      "environment": [
+        {
+          "name": "TRACELENS_ENV",
+          "value": "production"
+        },
+        {
+          "name": "TRACELENS_LOG_FORMAT",
+          "value": "json"
+        },
+        {
+          "name": "TRACELENS_LOG_LEVEL",
+          "value": "INFO"
+        },
+        {
+          "name": "TRACELENS_ALERTING_ENABLED",
+          "value": "true"
+        },
+        {
+          "name": "TRACELENS_RETENTION_ENABLED",
+          "value": "true"
+        },
+        {
+          "name": "TRACELENS_MAX_REQUEST_BODY_BYTES",
+          "value": "5242880"
+        },
+        {
+          "name": "TRACELENS_DB_POOL_SIZE",
+          "value": "10"
+        },
+        {
+          "name": "TRACELENS_DB_MAX_OVERFLOW",
+          "value": "10"
+        },
+        {
+          "name": "TRACELENS_DB_STATEMENT_TIMEOUT_MS",
+          "value": "30000"
+        },
+        {
+          "name": "TRACELENS_DEFAULT_RETENTION_DAYS",
+          "value": "30"
+        },
+        {
+          "name": "TRACELENS_ANOMALY_DETECTION_ENABLED",
+          "value": "true"
+        },
+        {
+          "name": "TRACELENS_ALERT_EVALUATION_INTERVAL_SECONDS",
+          "value": "30"
+        },
+        {
+          "name": "TRACELENS_RETENTION_PURGE_INTERVAL_MINUTES",
+          "value": "60"
+        },
+        {
+          "name": "TRACELENS_RETENTION_BATCH_SIZE",
+          "value": "10000"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "TRACELENS_DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:tracelens/database-url"
+        },
+        {
+          "name": "TRACELENS_ADMIN_TOKEN",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:tracelens/admin-token"
+        },
+        {
+          "name": "TRACELENS_REDIS_URL",
+          "valueFrom": "arn:aws:ssm:REGION:ACCOUNT_ID:parameter/tracelens/redis-url"
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)\""
+        ],
+        "interval": 15,
+        "timeout": 3,
+        "retries": 3,
+        "startPeriod": 20
+      },
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {
+        "initProcessEnabled": true
+      },
+      "ulimits": [
+        {
+          "name": "nofile",
+          "softLimit": 65536,
+          "hardLimit": 65536
+        }
+      ],
+      "stopTimeout": 30,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/tracelens/worker",
+          "awslogs-region": "REGION",
+          "awslogs-stream-prefix": "worker",
+          "awslogs-create-group": "true"
+        }
+      }
+    }
+  ]
+}

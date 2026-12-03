@@ -73,6 +73,9 @@ COMMON_SETTINGS: dict[str, Any] = {
     "anomaly_min_baseline_buckets": 4,
     "anomaly_min_samples": 5,
     "anomaly_score_threshold": 3.0,
+    # Security: the shared apps run open; dedicated tests build apps with auth and limits on.
+    "ingest_auth_required": False,
+    "ingest_rate_limit_per_minute": 0,
 }
 
 
@@ -205,7 +208,7 @@ def clean_tables(app: FastAPI) -> Iterator[None]:
             # (TRUNCATE rewrites relation files, which is slow on Windows).
             tables = (
                 "notifications", "alert_instances", "alert_rules", "anomalies",
-                "retention_policies", "events", "services",
+                "retention_policies", "api_keys", "events", "services",
             )  # fmt: skip
             for table in tables:
                 conn.execute(text(f"DELETE FROM {table}"))

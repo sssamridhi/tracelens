@@ -1,8 +1,9 @@
 # TraceLens architecture
 
 TraceLens is a small observability platform: applications ship events/logs to it,
-it persists them in PostgreSQL, exposes a searchable API, and (in later
-milestones) derives reliability metrics, dashboards and alerts from them.
+it persists them in PostgreSQL, exposes a searchable API, and derives
+reliability metrics, dashboards, alerts and anomalies from them. This document
+describes the system as built through Milestone 8.
 
 ## System overview
 
@@ -10,8 +11,9 @@ milestones) derives reliability metrics, dashboards and alerts from them.
  producers                     TraceLens                            operators
  ─────────                     ─────────                            ─────────
  app A ─┐   POST /api/v1/events   ┌──────────────────────┐
- app B ─┼──────────────────────▶  │  FastAPI API service │ ◀── GET /api/v1/events ── engineer / UI
- app C ─┘                         │  (uvicorn)           │ ◀── GET /health, /ready ── orchestrator
+ app B ─┼───── X-API-Key ───────▶  │  FastAPI API service │ ◀── Bearer admin token ── engineer / UI
+ app C ─┘                         │  (uvicorn, N replicas│ ◀── GET /health, /ready ── orchestrator
+                                  │   + 1 "worker")      │
                                   └──────────┬───────────┘
                                              │ SQLAlchemy (psycopg 3)
                                              ▼
@@ -31,7 +33,8 @@ milestones) derives reliability metrics, dashboards and alerts from them.
                                   │     Grafana Tempo    │ ───────────────┘
                                   └──────────────────────┘
 
- Planned (see milestones.md):  alert engine, anomaly detection, WebSocket tail
+ Production shape (deploy/): migrate job → api replicas (jobs off) + worker (jobs on, advisory-lock
+ elected) + Redis (stream fan-out) behind nginx/ALB; PostgreSQL on RDS. See docs/runbook.md.
 ```
 
 ## Layering inside the API service
@@ -56,8 +59,13 @@ HTTP-specific errors; services raise `core.exceptions.AppError` subclasses that
 
 ## Request flows
 
-**Ingest** — `POST /api/v1/events` → body validated (`EventBatchIn`) →
-`IngestionService.ingest` checks batch size, resolves every `service` name to a
+**Ingest** — `POST /api/v1/events` → `BodySizeLimitMiddleware` rejects bodies over
+`max_request_body_bytes` (413) → `authenticate_ingest` resolves `X-API-Key` to its
+service (401 if missing-when-required, malformed, unknown or revoked; `last_used_at`
+refreshed at most once a minute) → `check_rate_limit` spends one token per event
+from the key's (or client IP's) bucket (429 + `Retry-After`) → body validated (`EventBatchIn`) →
+`IngestionService.ingest` rejects events for any service other than the key's (403),
+checks batch size, resolves every `service` name to a
 registered row in one query, rejects the whole batch with 422 if any is
 unknown, inserts all rows and commits once → `201 {accepted, ids}`.
 
@@ -163,7 +171,13 @@ evaluation are in [retention.md](retention.md).
 | HTTP `route` label | Request path matched against the app's own OpenAPI route templates | Bounded cardinality (`/api/v1/events/{event_id}`, never raw ids) without depending on FastAPI routing internals. |
 | Grafana dashboard | Committed JSON, provisioned read-only; a test checks every PromQL query against the registry | The dashboard cannot silently drift from the instrumentation. |
 | Tracer provider | Per app instance on `app.state.tracing`, never installed globally; SQLAlchemy instrumented per engine with `EngineTracer` | Same reasoning as the registry: independent apps in one process, deterministic tests with an in-memory exporter. |
-| Alert evaluation | In-process asyncio loop, sync work in a worker thread, deterministic `evaluate(now)` | One deployable unit for this scale; the evaluator is a pure function of the clock so tests drive it with fixed times. Multiple API replicas would each evaluate (duplicate webhooks); a separate worker is the next step when that matters. |
+| Alert evaluation | In-process asyncio loop, sync work in a worker thread, deterministic `evaluate(now)` | One deployable unit for this scale; the evaluator is a pure function of the clock so tests drive it with fixed times. |
+| Scheduler across replicas | Every tick takes `pg_try_advisory_lock` on a dedicated connection; losers skip and count `scheduler_ticks{outcome="skipped"}` | Exactly-once evaluation and webhook delivery per interval without a separate coordination service; the production layout still runs the jobs in one `worker` so API replicas stay stateless and cheap. |
+| Ingest authentication | Per-service random keys (`tl_` + 32 bytes), SHA-256 at rest, prefix kept for display, bound to one service | A leaked key can only write that service's events; hashing is cheap because keys are high-entropy secrets, not passwords. Mandatory in production by default. |
+| Management authentication | One admin bearer token from the environment, constant-time compared; required in production | The management surface is small and operator-only; per-user auth/RBAC would be the next step if several teams share an instance. |
+| Rate limiting | Token bucket per key/client in process memory, cost = events in the batch | No extra dependency and no hot path round-trip; the trade-off (limit is per replica) is documented rather than hidden. |
+| Request size | Pure-ASGI limit on `Content-Length` and on streamed bytes | Rejects before parsing; the edge proxy has a slightly larger cap so the API's JSON 413 is what clients see. |
+| Statement timeout | libpq `options=-c statement_timeout=…` on every pooled connection | A runaway query cannot hold a pool slot forever; migrations run with the timeout off. |
 | Notification delivery | Database outbox with per-row backoff schedule, no in-process sleeping | Retries survive crashes, are visible via the API, and never block an evaluation pass. |
 | Anomaly model | Mean/stddev z-score of the latest completed bucket vs. the preceding N non-empty buckets, one-sided, with a stddev floor and minimum sample/bucket counts | Transparent and explainable (`GET /anomalies/baseline` shows every input); a flat baseline cannot produce infinite scores; idle periods are gaps, not zeros. Seasonality-aware baselines are a later refinement. |
 | Stream fan-out | In-process queues by default; Redis pub/sub when configured; bounded per-subscriber queue, drop-oldest | No broker needed for one replica; horizontal scale is a config change; a slow client can never stall ingestion. |
@@ -282,6 +296,18 @@ retention_policies (M7)
   created_at, updated_at timestamptz NOT NULL
 ```
 
+```
+api_keys
+  id              uuid          PK
+  service_id      uuid          NOT NULL FK → services.id ON DELETE CASCADE   ix_api_keys_service_id
+  name            varchar(100)  NOT NULL
+  key_prefix      varchar(16)   NOT NULL                 first characters, for display
+  key_hash        varchar(64)   UNIQUE NOT NULL          sha256(plaintext); the plaintext is never stored
+  created_at      timestamptz   NOT NULL
+  last_used_at    timestamptz                            refreshed at most once a minute
+  revoked_at      timestamptz                            NULL while active
+```
+
 Constraint and index names follow the convention in `db/base.py` so Alembic
 can always generate reversible migrations. Retention/partitioning of `events`
 is deferred to the retention milestone.
@@ -302,7 +328,7 @@ dashboards become hot.
 | `tracelens_http_requests_total` | counter | `method`, `route`, `status` | requests handled by the TraceLens API |
 | `tracelens_http_request_duration_seconds` | histogram | `method`, `route` | request latency |
 | `tracelens_http_requests_in_progress` | gauge | | in-flight requests (the scrape counts itself) |
-| `tracelens_ingest_batches_total` | counter | `outcome` | `accepted`, `rejected_unknown_service`, `rejected_too_large` |
+| `tracelens_ingest_batches_total` | counter | `outcome` | `accepted`, `rejected_unknown_service`, `rejected_too_large`, `rejected_unauthenticated`, `rejected_forbidden`, `rejected_rate_limited` |
 | `tracelens_events_ingested_total` | counter | `service`, `environment`, `status_class`, `error` | events accepted by the ingest API; `error` uses the metrics-API definition |
 | `tracelens_event_latency_seconds` | histogram | `service`, `environment` | reported `latency_ms` of ingested events |
 | `tracelens_db_pool_connections` | gauge | `state` | SQLAlchemy pool `size`, `checked_in`, `checked_out`, `overflow` |
@@ -317,12 +343,19 @@ dashboards become hot.
 | `tracelens_stream_events_dropped_total` | counter | | events dropped for slow subscribers |
 | `tracelens_retention_purges_total` | counter | `outcome` | purge runs: `ok`, `error` |
 | `tracelens_retention_events_deleted_total` | counter | | events deleted by purges |
+| `tracelens_requests_too_large_total` | counter | | requests rejected with 413 by the body-size limit |
+| `tracelens_scheduler_ticks_total` | counter | `outcome` | scheduler ticks: `ok`, `skipped` (lock held elsewhere), `error` |
 
 Prometheus scrapes `api:8000/metrics` every 15 s (`docker/prometheus/prometheus.yml`).
 Grafana is provisioned with that datasource and the `TraceLens overview`
 dashboard (`docker/grafana/`).
 
-## API surface (Milestones 1-7)
+## API surface (Milestones 1-8)
+
+Authentication: `POST /api/v1/events` takes `X-API-Key` (required when
+`ingest_auth_enforced`); every other `/api/v1` route, including the WebSocket
+handshake, takes `Authorization: Bearer <admin token>` when one is configured.
+`/health`, `/ready`, `/metrics` and `/docs` are unauthenticated.
 
 | Method | Path | Purpose | Success |
 |---|---|---|---|
@@ -332,7 +365,10 @@ dashboard (`docker/grafana/`).
 | POST | `/api/v1/services` | Register a service | 201 |
 | GET | `/api/v1/services` | List services | 200 |
 | GET | `/api/v1/services/{name}` | Get one service | 200 / 404 |
-| POST | `/api/v1/events` | Ingest 1..N events atomically | 201 |
+| POST | `/api/v1/services/{name}/api-keys` | Issue an ingest key (plaintext returned once) | 201 / 404 |
+| GET | `/api/v1/services/{name}/api-keys` | List keys: prefixes, usage, revocation | 200 / 404 |
+| DELETE | `/api/v1/services/{name}/api-keys/{id}` | Revoke a key (idempotent) | 200 / 404 |
+| POST | `/api/v1/events` | Ingest 1..N events atomically | 201 / 401 / 403 / 413 / 429 |
 | GET | `/api/v1/events` | Search with filters + cursor pagination | 200 |
 | GET | `/api/v1/events/{id}` | Get one event | 200 / 404 |
 | WS | `/api/v1/events/stream` | Live feed of accepted events matching the filters | 1008 on bad filters |
@@ -385,18 +421,21 @@ Interactive docs at `/docs`.
 ```
 src/tracelens/
   app.py            create_app() factory        main.py   ASGI entry point
-  core/             config.py  logging.py  exceptions.py
-  api/              deps.py  errors.py  middleware.py  health.py  prometheus.py  stream.py (WebSocket pump)
-                    v1/{router,services,events,metrics,alert_rules,alerts,incidents,anomalies,retention}.py
+  core/             config.py  logging.py  exceptions.py  security.py (key hashing)  ratelimit.py (token bucket)
+  api/              deps.py  auth.py  errors.py  middleware.py  limits.py (body size)  health.py  prometheus.py
+                    stream.py (WebSocket pump)
+                    v1/{router,services,api_keys,events,metrics,alert_rules,alerts,incidents,anomalies,retention}.py
   streaming/        broadcaster.py (in-process + Redis fan-out)
   observability/    metrics.py (registry, collectors)  routes.py (route templates)  tracing.py
-  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  alerts.py  incidents.py  anomalies.py
-                    streaming.py  retention.py  health.py
-  services/         registry.py  ingestion.py  queries.py  metrics.py  alerting.py  notifications.py  incidents.py
-                    anomalies.py  retention.py  scheduler.py
-  repositories/     services.py  events.py  metrics.py  alerts.py  anomalies.py  retention.py
-  db/               base.py  session.py  models/{service,event,alert,anomaly,retention}.py
+  schemas/          common.py  pagination.py  services.py  api_keys.py  events.py  metrics.py  alerts.py  incidents.py
+                    anomalies.py  streaming.py  retention.py  health.py
+  services/         registry.py  api_keys.py  ingestion.py  queries.py  metrics.py  alerting.py  notifications.py
+                    incidents.py  anomalies.py  retention.py  scheduler.py
+  repositories/     services.py  api_keys.py  events.py  metrics.py  alerts.py  anomalies.py  retention.py
+  db/               base.py  session.py  models/{service,api_key,event,alert,anomaly,retention}.py
 alembic/            env.py + versions/          tests/   unit/  integration/  conftest.py
 docker/             prometheus/prometheus.yml  grafana/provisioning/  grafana/dashboards/  tempo/tempo.yml
-docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/
+deploy/             compose.prod.yml  nginx/tracelens.conf  ecs/*.json + README  rds/parameters.json + README  scripts/{backup,restore}.sh
+scripts/            loadtest.py
+docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/ (architecture, milestones, retention, runbook, capacity)
 ```

@@ -1,0 +1,69 @@
+{
+  "family": "tracelens-migrate",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "networkMode": "awsvpc",
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/tracelens-task-execution",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/tracelens-task",
+  "containerDefinitions": [
+    {
+      "name": "migrate",
+      "image": "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/tracelens:TAG",
+      "essential": true,
+      "command": [
+        "alembic",
+        "upgrade",
+        "head"
+      ],
+      "environment": [
+        {
+          "name": "TRACELENS_ENV",
+          "value": "production"
+        },
+        {
+          "name": "TRACELENS_LOG_FORMAT",
+          "value": "json"
+        },
+        {
+          "name": "TRACELENS_LOG_LEVEL",
+          "value": "INFO"
+        },
+        {
+          "name": "TRACELENS_DB_STATEMENT_TIMEOUT_MS",
+          "value": "0"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "TRACELENS_DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:tracelens/database-url"
+        },
+        {
+          "name": "TRACELENS_ADMIN_TOKEN",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:tracelens/admin-token"
+        }
+      ],
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {
+        "initProcessEnabled": true
+      },
+      "stopTimeout": 30,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/tracelens/migrate",
+          "awslogs-region": "REGION",
+          "awslogs-stream-prefix": "migrate",
+          "awslogs-create-group": "true"
+        }
+      }
+    }
+  ]
+}

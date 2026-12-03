@@ -1,0 +1,16 @@
+[
+  { "ParameterName": "rds.force_ssl", "ParameterValue": "1", "ApplyMethod": "immediate" },
+  { "ParameterName": "shared_preload_libraries", "ParameterValue": "pg_stat_statements", "ApplyMethod": "pending-reboot" },
+  { "ParameterName": "pg_stat_statements.track", "ParameterValue": "all", "ApplyMethod": "immediate" },
+  { "ParameterName": "track_io_timing", "ParameterValue": "1", "ApplyMethod": "immediate" },
+  { "ParameterName": "log_min_duration_statement", "ParameterValue": "500", "ApplyMethod": "immediate" },
+  { "ParameterName": "log_lock_waits", "ParameterValue": "1", "ApplyMethod": "immediate" },
+  { "ParameterName": "log_temp_files", "ParameterValue": "0", "ApplyMethod": "immediate" },
+  { "ParameterName": "idle_in_transaction_session_timeout", "ParameterValue": "60000", "ApplyMethod": "immediate" },
+  { "ParameterName": "statement_timeout", "ParameterValue": "120000", "ApplyMethod": "immediate" },
+  { "ParameterName": "work_mem", "ParameterValue": "16384", "ApplyMethod": "immediate" },
+  { "ParameterName": "random_page_cost", "ParameterValue": "1.1", "ApplyMethod": "immediate" },
+  { "ParameterName": "autovacuum_vacuum_scale_factor", "ParameterValue": "0.02", "ApplyMethod": "immediate" },
+  { "ParameterName": "autovacuum_analyze_scale_factor", "ParameterValue": "0.01", "ApplyMethod": "immediate" },
+  { "ParameterName": "autovacuum_vacuum_cost_limit", "ParameterValue": "1000", "ApplyMethod": "immediate" }
+]

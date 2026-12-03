@@ -28,3 +28,5 @@ htmlcov/
 .vscode/
 .DS_Store
 Thumbs.db
+.pgdata-load/
+.loadstack.json

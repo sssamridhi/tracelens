@@ -9,6 +9,7 @@ from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
 from tracelens.core.config import Settings
+from tracelens.core.ratelimit import TokenBucketLimiter
 from tracelens.observability.metrics import Metrics
 from tracelens.streaming.broadcaster import Broadcaster
 
@@ -37,7 +38,13 @@ def get_broadcaster(request: Request) -> Broadcaster:
     return broadcaster
 
 
+def get_rate_limiter(request: Request) -> TokenBucketLimiter:
+    limiter: TokenBucketLimiter = request.app.state.rate_limiter
+    return limiter
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings_dep)]
 DbDep = Annotated[Session, Depends(get_db)]
 MetricsDep = Annotated[Metrics, Depends(get_metrics)]
 BroadcasterDep = Annotated[Broadcaster, Depends(get_broadcaster)]
+RateLimiterDep = Annotated[TokenBucketLimiter, Depends(get_rate_limiter)]

@@ -16,7 +16,7 @@ from tracelens.core.config import Settings
 from tracelens.db.models import Event
 from tracelens.services.retention import RetentionPurger
 
-NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)  # fixed, far from the wall clock
 
 
 def register(client: TestClient, *names: str) -> None:
