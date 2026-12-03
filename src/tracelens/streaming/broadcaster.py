@@ -21,9 +21,9 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import redis
 import redis.asyncio as aioredis
@@ -166,7 +166,8 @@ class RedisBroadcaster:
         finally:
             with contextlib.suppress(Exception):
                 await pubsub.unsubscribe(CHANNEL)
-                await pubsub.aclose()  # type: ignore[no-untyped-call]
+                # redis-py < 8.2 leaves aclose() untyped; the cast keeps mypy happy on both.
+                await cast(Callable[[], Awaitable[None]], pubsub.aclose)()
 
 
 Broadcaster = InProcessBroadcaster | RedisBroadcaster
