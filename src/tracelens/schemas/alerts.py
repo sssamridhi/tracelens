@@ -24,6 +24,9 @@ from tracelens.schemas.services import SERVICE_NAME_PATTERN
 class AlertMetric(str, Enum):
     error_rate = "error_rate"  # errors / total over the window, 0..1
     p95_latency_ms = "p95_latency_ms"  # 95th percentile of latency_ms over the window
+    # Highest anomaly score (error rate or p95 latency) of the latest completed anomaly
+    # bucket; uses the TRACELENS_ANOMALY_* bucket/baseline settings, not window_minutes.
+    anomaly_score = "anomaly_score"
 
 
 class AlertState(str, Enum):
@@ -57,7 +60,12 @@ class AlertRuleCreate(BaseModel):
     enabled: bool = True
     metric: AlertMetric
     threshold: float = Field(
-        ..., ge=0, description="error_rate: 0..1 ratio. p95_latency_ms: milliseconds."
+        ...,
+        ge=0,
+        description=(
+            "error_rate: 0..1 ratio. p95_latency_ms: milliseconds. "
+            "anomaly_score: standard deviations above the baseline (e.g. 3)."
+        ),
     )
     service: str | None = Field(
         None, max_length=100, pattern=SERVICE_NAME_PATTERN, description="Omit for every service."

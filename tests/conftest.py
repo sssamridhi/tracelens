@@ -65,6 +65,13 @@ COMMON_SETTINGS: dict[str, Any] = {
     "alert_webhook_max_attempts": 3,
     "alert_webhook_backoff_seconds": 60,
     "max_timeline_items": 50,
+    # Anomaly detection: small buckets/baselines so tests need little data.
+    "anomaly_detection_enabled": False,
+    "anomaly_bucket_minutes": 5,
+    "anomaly_baseline_buckets": 6,
+    "anomaly_min_baseline_buckets": 4,
+    "anomaly_min_samples": 5,
+    "anomaly_score_threshold": 3.0,
 }
 
 
@@ -195,7 +202,10 @@ def clean_tables(app: FastAPI) -> Iterator[None]:
         with app.state.engine.begin() as conn:
             # DELETE in dependency order: far cheaper than TRUNCATE for tiny tables
             # (TRUNCATE rewrites relation files, which is slow on Windows).
-            for table in ("notifications", "alert_instances", "alert_rules", "events", "services"):
+            tables = (
+                "notifications", "alert_instances", "alert_rules", "anomalies", "events", "services"
+            )  # fmt: skip
+            for table in tables:
                 conn.execute(text(f"DELETE FROM {table}"))
 
     truncate()

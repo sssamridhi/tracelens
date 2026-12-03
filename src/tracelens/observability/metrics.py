@@ -162,6 +162,23 @@ class Metrics:
         for delivery_outcome in ("delivered", "retry", "failed"):
             self.alert_notifications.labels(outcome=delivery_outcome)
 
+        self.anomaly_detections = Counter(
+            "tracelens_anomaly_detections",
+            "Anomaly detection passes by outcome",
+            ["outcome"],
+            registry=reg,
+        )
+        for detection_outcome in ("ok", "error"):
+            self.anomaly_detections.labels(outcome=detection_outcome)
+        self.anomalies_detected = Counter(
+            "tracelens_anomalies_detected",
+            "Anomalies recorded, by metric",
+            ["metric"],
+            registry=reg,
+        )
+        for anomaly_metric in ("error_rate", "p95_latency_ms"):
+            self.anomalies_detected.labels(metric=anomaly_metric)
+
     def attach_engine(self, engine: Engine) -> None:
         self.registry.register(DbPoolCollector(engine))
 
@@ -203,6 +220,12 @@ class Metrics:
 
     def record_notification(self, outcome: str) -> None:
         self.alert_notifications.labels(outcome=outcome).inc()
+
+    def record_anomaly_detection(self, outcome: str) -> None:
+        self.anomaly_detections.labels(outcome=outcome).inc()
+
+    def record_anomaly(self, metric: str) -> None:
+        self.anomalies_detected.labels(metric=metric).inc()
 
     def render(self) -> bytes:
         return generate_latest(self.registry)

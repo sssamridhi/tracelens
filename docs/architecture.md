@@ -105,6 +105,27 @@ reschedules with exponential backoff, or marks them `failed` after
 `alert_webhook_max_attempts`. Retries therefore survive restarts and ride on
 the next tick.
 
+**Anomaly detection** — on the same tick (before alert evaluation),
+`AnomalyDetector.detect()` scores, for every registered service and for both
+`error_rate` and `p95_latency_ms`, the latest *completed* bucket: `now` is
+aligned down to a `TRACELENS_ANOMALY_BUCKET_MINUTES` boundary, the bucket just
+before it is scored and the `TRACELENS_ANOMALY_BASELINE_BUCKETS` buckets before
+that form the baseline (one `timeseries` query per service and metric). With
+mean/stddev of the non-empty baseline buckets:
+
+```
+score = max(0, (value - mean) / max(stddev, floor))      floor: 0.01 (rate), 5 ms (p95)
+```
+
+A bucket is scorable only with ≥ `anomaly_min_samples` events (latency samples
+for p95) and ≥ `anomaly_min_baseline_buckets` non-empty baseline buckets.
+Scores ≥ `anomaly_score_threshold` are inserted into `anomalies` with
+`ON CONFLICT DO NOTHING` on `(service, metric, bucket_start)`, so repeated
+ticks inside one bucket period are idempotent. Alert rules with
+`metric = anomaly_score` reuse the same scoring for their scope (service,
+environment, route) and take the higher of the two metric scores, so an
+anomaly can fire an alert and a webhook like any threshold rule.
+
 ## Key decisions
 
 | Decision | Choice | Why |
@@ -127,6 +148,7 @@ the next tick.
 | Tracer provider | Per app instance on `app.state.tracing`, never installed globally; SQLAlchemy instrumented per engine with `EngineTracer` | Same reasoning as the registry: independent apps in one process, deterministic tests with an in-memory exporter. |
 | Alert evaluation | In-process asyncio loop, sync work in a worker thread, deterministic `evaluate(now)` | One deployable unit for this scale; the evaluator is a pure function of the clock so tests drive it with fixed times. Multiple API replicas would each evaluate (duplicate webhooks); a separate worker is the next step when that matters. |
 | Notification delivery | Database outbox with per-row backoff schedule, no in-process sleeping | Retries survive crashes, are visible via the API, and never block an evaluation pass. |
+| Anomaly model | Mean/stddev z-score of the latest completed bucket vs. the preceding N non-empty buckets, one-sided, with a stddev floor and minimum sample/bucket counts | Transparent and explainable (`GET /anomalies/baseline` shows every input); a flat baseline cannot produce infinite scores; idle periods are gaps, not zeros. Seasonality-aware baselines are a later refinement. |
 | Trace context on events | `trace_id`/`span_id` columns; `traceparent` accepted on ingest and parsed, never stored verbatim | Producers can forward their W3C header unchanged; TraceLens stores the canonical ids and indexes `trace_id` for Tempo → events lookups. |
 
 ## Database schema
@@ -209,7 +231,27 @@ notifications (M5)  -- webhook outbox
 
 indexes
   ix_notifications_pending (next_attempt_at) WHERE status = 'pending'
+
+anomalies (M6)
+  id              uuid          PK
+  service_id      uuid          NOT NULL FK → services.id ON DELETE CASCADE
+  metric          varchar(20)   NOT NULL CHECK IN (error_rate, p95_latency_ms)
+  bucket_start    timestamptz   NOT NULL
+  bucket_end      timestamptz   NOT NULL
+  value           double        NOT NULL
+  samples         integer       NOT NULL
+  baseline_mean   double        NOT NULL
+  baseline_stddev double        NOT NULL
+  baseline_buckets integer      NOT NULL
+  score           double        NOT NULL CHECK >= 0
+  detected_at     timestamptz   NOT NULL DEFAULT now()
+  UNIQUE (service_id, metric, bucket_start)
+
+indexes
+  ix_anomalies_bucket_start (bucket_start)
 ```
+
+`alert_rules.metric` additionally allows `anomaly_score` since M6.
 
 Constraint and index names follow the convention in `db/base.py` so Alembic
 can always generate reversible migrations. Retention/partitioning of `events`
@@ -239,12 +281,14 @@ dashboards become hot.
 | `tracelens_alert_transitions_total` | counter | `to_state` | instance transitions into `pending`, `firing`, `resolved` |
 | `tracelens_alerts_firing` | gauge | | instances in `firing` after the last pass |
 | `tracelens_alert_notifications_total` | counter | `outcome` | webhook attempts: `delivered`, `retry`, `failed` |
+| `tracelens_anomaly_detections_total` | counter | `outcome` | detection passes: `ok`, `error` |
+| `tracelens_anomalies_detected_total` | counter | `metric` | anomalies recorded, by metric |
 
 Prometheus scrapes `api:8000/metrics` every 15 s (`docker/prometheus/prometheus.yml`).
 Grafana is provisioned with that datasource and the `TraceLens overview`
 dashboard (`docker/grafana/`).
 
-## API surface (Milestones 1-5)
+## API surface (Milestones 1-6)
 
 | Method | Path | Purpose | Success |
 |---|---|---|---|
@@ -269,7 +313,11 @@ dashboard (`docker/grafana/`).
 | GET | `/api/v1/alerts` | List alert instances, newest first | 200 / 422 |
 | GET | `/api/v1/alerts/{id}` | One alert with its notification log | 200 / 404 |
 | POST | `/api/v1/alerts/evaluate` | Evaluate all rules now and deliver due webhooks | 200 |
-| GET | `/api/v1/incidents/timeline` | Alert transitions + error events in a window | 200 / 404 / 422 |
+| GET | `/api/v1/incidents/timeline` | Alert transitions, anomalies + error events in a window | 200 / 404 / 422 |
+| GET | `/api/v1/anomalies` | List recorded anomalies, newest bucket first | 200 / 422 |
+| GET | `/api/v1/anomalies/{id}` | One anomaly | 200 / 404 |
+| GET | `/api/v1/anomalies/baseline` | Live score of the latest completed bucket for a scope | 200 / 404 |
+| POST | `/api/v1/anomalies/detect` | Run detection for every service now | 200 |
 
 Filters on `GET /api/v1/events`: `service`, `environment`, `level`,
 `status_code`, `status_class` (`1xx`..`5xx`), `route`, `method`,
@@ -286,7 +334,10 @@ windows that would exceed `TRACELENS_MAX_TIMESERIES_POINTS`.
 Filters on `GET /api/v1/alerts`: `rule_id`, `state`, `service`, `from`/`to`
 (on `started_at`), `limit`. On `GET /api/v1/incidents/timeline`: `service`
 (404 if unregistered; global rules are included), `environment`, `from`, `to`,
-`limit` (≤ `TRACELENS_MAX_TIMELINE_ITEMS`). Interactive docs at `/docs`.
+`limit` (≤ `TRACELENS_MAX_TIMELINE_ITEMS`). On `GET /api/v1/anomalies`:
+`service`, `metric`, `min_score`, `from`/`to` (on `bucket_start`), `limit`; on
+`/anomalies/baseline`: `service`, `environment`, `route`, `metric`.
+Interactive docs at `/docs`.
 
 ## Repository layout
 
@@ -295,12 +346,13 @@ src/tracelens/
   app.py            create_app() factory        main.py   ASGI entry point
   core/             config.py  logging.py  exceptions.py
   api/              deps.py  errors.py  middleware.py  health.py  prometheus.py
-                    v1/{router,services,events,metrics,alert_rules,alerts,incidents}.py
+                    v1/{router,services,events,metrics,alert_rules,alerts,incidents,anomalies}.py
   observability/    metrics.py (registry, collectors)  routes.py (route templates)  tracing.py
-  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  alerts.py  incidents.py  health.py
-  services/         registry.py  ingestion.py  queries.py  metrics.py  alerting.py  notifications.py  incidents.py  scheduler.py
-  repositories/     services.py  events.py  metrics.py  alerts.py
-  db/               base.py  session.py  models/{service,event,alert}.py
+  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  alerts.py  incidents.py  anomalies.py  health.py
+  services/         registry.py  ingestion.py  queries.py  metrics.py  alerting.py  notifications.py  incidents.py
+                    anomalies.py  scheduler.py
+  repositories/     services.py  events.py  metrics.py  alerts.py  anomalies.py
+  db/               base.py  session.py  models/{service,event,alert,anomaly}.py
 alembic/            env.py + versions/          tests/   unit/  integration/  conftest.py
 docker/             prometheus/prometheus.yml  grafana/provisioning/  grafana/dashboards/  tempo/tempo.yml
 docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/

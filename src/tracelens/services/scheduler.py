@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from tracelens.core.config import Settings
 from tracelens.observability.metrics import Metrics
 from tracelens.services.alerting import AlertEvaluator
+from tracelens.services.anomalies import AnomalyDetector
 from tracelens.services.notifications import WebhookNotifier
 
 log = logging.getLogger(__name__)
@@ -31,7 +32,9 @@ def run_alerting_tick(
     *,
     transport: httpx2.BaseTransport | None = None,
 ) -> None:
-    """Evaluate all rules, then deliver whatever notifications are due."""
+    """Detect anomalies, evaluate all rules, then deliver whatever notifications are due."""
+    if settings.anomaly_detection_enabled:
+        AnomalyDetector(session, settings, metrics).detect()
     AlertEvaluator(session, settings, metrics).evaluate()
     WebhookNotifier(session, settings, metrics, transport=transport).deliver_due()
 

@@ -25,7 +25,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from tracelens.db.base import Base
 from tracelens.db.models.service import Service
 
-ALERT_METRICS = ("error_rate", "p95_latency_ms")
+ALERT_METRICS = ("error_rate", "p95_latency_ms", "anomaly_score")
 ALERT_STATES = ("pending", "firing", "resolved")
 NOTIFICATION_KINDS = ("firing", "resolved")
 NOTIFICATION_STATUSES = ("pending", "delivered", "failed")
@@ -66,7 +66,9 @@ class AlertRule(Base):
     service: Mapped[Service | None] = relationship(lazy="joined")
 
     __table_args__ = (
-        CheckConstraint("metric IN ('error_rate', 'p95_latency_ms')", name="metric_valid"),
+        CheckConstraint(
+            "metric IN ('error_rate', 'p95_latency_ms', 'anomaly_score')", name="metric_valid"
+        ),
         CheckConstraint("threshold >= 0", name="threshold_non_negative"),
         CheckConstraint(
             "window_minutes >= 1 AND window_minutes <= 1440", name="window_minutes_range"

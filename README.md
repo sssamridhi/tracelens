@@ -4,14 +4,16 @@ A small, production-style observability platform. Applications send events/logs
 to TraceLens; it stores them in PostgreSQL, exposes a searchable API and
 computes reliability metrics (error rate, latency percentiles, time series),
 exports Prometheus metrics, ships a provisioned Grafana dashboard, can emit
-OpenTelemetry traces to Grafana Tempo, and evaluates alert rules with webhook
-notifications and an incident timeline, with health probes, structured logs and
-a migration-managed schema. Anomaly detection and live streaming are on the
+OpenTelemetry traces to Grafana Tempo, evaluates alert rules with webhook
+notifications and an incident timeline, and flags statistical anomalies in
+error rate and latency, with health probes, structured logs and a
+migration-managed schema. Live streaming, retention and hardening are on the
 [roadmap](docs/milestones.md).
 
 **Status:** Milestones 1 (foundation & ingestion), 2 (reliability metrics),
-3 (Prometheus & Grafana), 4 (OpenTelemetry tracing) and 5 (alert rules &
-incidents) are complete. Everything below exists and is covered by tests.
+3 (Prometheus & Grafana), 4 (OpenTelemetry tracing), 5 (alert rules &
+incidents) and 6 (anomaly detection) are complete. Everything below exists and
+is covered by tests.
 
 ## What works today
 
@@ -33,7 +35,7 @@ incidents) are complete. Everything below exists and is covered by tests.
   - `GET /api/v1/metrics/services`: per-service summary for a dashboard
     landing page, including services with no recent events
 - Alert rules: `POST/GET/PATCH/DELETE /api/v1/alert-rules`. A rule watches
-  `error_rate` (0..1) or `p95_latency_ms` over a sliding window, optionally scoped
+  `error_rate` (0..1), `p95_latency_ms` or `anomaly_score` over a sliding window, optionally scoped
   to a service/environment/route, and fires when the value exceeds `threshold`
   for `for_minutes` (needs at least `min_samples` events). Rules are evaluated
   every `TRACELENS_ALERT_EVALUATION_INTERVAL_SECONDS` by a background loop in the
@@ -44,16 +46,24 @@ incidents) are complete. Everything below exists and is covered by tests.
 - Webhook notifications: rules with a `webhook_url` get a JSON POST when an
   alert fires and when it resolves, through a database outbox with exponential
   backoff retries (`TRACELENS_ALERT_WEBHOOK_MAX_ATTEMPTS`) and a per-attempt log
+- Anomaly detection: on every alerting tick (and via `POST /api/v1/anomalies/detect`)
+  each service's latest completed 5-minute bucket is scored against the 12
+  buckets before it, for error rate and p95 latency. A bucket at least
+  `TRACELENS_ANOMALY_SCORE_THRESHOLD` standard deviations above the baseline mean
+  (one-sided, with a minimum sample count and a stddev floor) is recorded once
+  as an anomaly. `GET /api/v1/anomalies` lists them; `GET /api/v1/anomalies/baseline`
+  shows the live score and why a bucket is or is not scorable. An alert rule with
+  `metric: anomaly_score` turns spikes into alerts and webhooks
 - Incident timeline: `GET /api/v1/incidents/timeline?service=&from=&to=` merges
-  alert firings/resolutions with error events (5xx or ERROR/CRITICAL), newest
-  first, with a summary and truncation flag
+  alert firings/resolutions, anomalies and error events (5xx or ERROR/CRITICAL),
+  newest first, with a summary and truncation flag
 - `GET /metrics`: Prometheus exposition of the API's own request metrics, ingest
   outcomes, ingested-event counters by service/environment/status class/error,
   an event-latency histogram and DB pool gauges (families listed in
   [docs/architecture.md](docs/architecture.md#prometheus-metric-families))
 - Prometheus and Grafana in the Compose stack, with a provisioned datasource and
   the `TraceLens overview` dashboard (ingest rate, error rate, latency p50/p95/p99,
-  API request rate and duration, batch outcomes, DB pool, alerting activity)
+  API request rate and duration, batch outcomes, DB pool, alerting and anomaly activity)
 - Opt-in OpenTelemetry tracing (`TRACELENS_OTEL_ENABLED=true`): a server span
   per API request named by route template (probes and `/metrics` excluded) with
   SQLAlchemy client spans for every statement, exported over OTLP/HTTP; log lines
@@ -135,6 +145,11 @@ curl -s -X POST localhost:8000/api/v1/alert-rules \
 curl -s -X POST localhost:8000/api/v1/alerts/evaluate      # evaluate now instead of waiting a tick
 curl -s 'localhost:8000/api/v1/alerts?state=firing'
 curl -s 'localhost:8000/api/v1/incidents/timeline?service=checkout-api'
+
+# What does the anomaly detector see for checkout-api right now?
+curl -s 'localhost:8000/api/v1/anomalies/baseline?service=checkout-api&metric=p95_latency_ms'
+# {"metric": "p95_latency_ms", "bucket_start": ..., "value": 812.4, "samples": 37, "baseline_buckets": 12,
+#  "mean": 120.3, "stddev": 14.9, "score": 46.4, "scorable": true, "reason": null, "threshold": 3.0, "is_anomaly": true}
 ```
 
 Webhook payloads are `{"type": "alert.firing" | "alert.resolved", "alert": {...}, "rule": {...}, "sent_at": ...}`
@@ -170,6 +185,12 @@ All settings are environment variables prefixed with `TRACELENS_` (a local
 | `TRACELENS_ALERT_WEBHOOK_MAX_ATTEMPTS` | `3` | Delivery attempts before a notification is marked `failed` |
 | `TRACELENS_ALERT_WEBHOOK_BACKOFF_SECONDS` | `30` | Base retry delay; doubles each attempt (retries ride on evaluation ticks) |
 | `TRACELENS_MAX_TIMELINE_ITEMS` | `500` | Largest incident-timeline page |
+| `TRACELENS_ANOMALY_DETECTION_ENABLED` | `true` | Run anomaly detection on each alerting tick |
+| `TRACELENS_ANOMALY_BUCKET_MINUTES` | `5` | Bucket size for scoring |
+| `TRACELENS_ANOMALY_BASELINE_BUCKETS` | `12` | Preceding buckets that form the baseline |
+| `TRACELENS_ANOMALY_MIN_BASELINE_BUCKETS` | `6` | Non-empty baseline buckets needed before scoring |
+| `TRACELENS_ANOMALY_MIN_SAMPLES` | `20` | Events (or latency samples) the scored bucket needs |
+| `TRACELENS_ANOMALY_SCORE_THRESHOLD` | `3.0` | Standard deviations above the mean that count as a spike |
 | `TRACELENS_OTEL_ENABLED` | `false` | Emit OpenTelemetry traces (requires an endpoint or console export) |
 | `TRACELENS_OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP/HTTP traces URL, e.g. `http://tempo:4318/v1/traces` |
 | `TRACELENS_OTEL_SERVICE_NAME` | `tracelens` | `service.name` resource attribute |
@@ -222,5 +243,5 @@ docs/            architecture.md  milestones.md
 
 ## Roadmap
 
-See [docs/milestones.md](docs/milestones.md): anomaly detection → live
-streaming & retention → hardening & deployment.
+See [docs/milestones.md](docs/milestones.md): live streaming & retention →
+hardening & deployment.

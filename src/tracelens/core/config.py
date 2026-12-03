@@ -73,6 +73,22 @@ class Settings(BaseSettings):
     )
     max_timeline_items: int = Field(500, ge=1, le=10_000)
 
+    # Anomaly detection (runs on the alerting tick)
+    anomaly_detection_enabled: bool = True
+    anomaly_bucket_minutes: int = Field(5, ge=1, le=60)
+    anomaly_baseline_buckets: int = Field(
+        12, ge=2, le=288, description="Preceding buckets that form the baseline."
+    )
+    anomaly_min_baseline_buckets: int = Field(
+        6, ge=2, description="Non-empty baseline buckets required before scoring."
+    )
+    anomaly_min_samples: int = Field(
+        20, ge=1, description="Events (or latency samples) the current bucket needs to be scored."
+    )
+    anomaly_score_threshold: float = Field(
+        3.0, gt=0, description="Standard deviations above the baseline mean that count as a spike."
+    )
+
     # OpenTelemetry tracing (off unless explicitly enabled)
     otel_enabled: bool = False
     otel_service_name: str | None = Field(
@@ -111,6 +127,12 @@ class Settings(BaseSettings):
     def _check_page_sizes(self) -> Settings:
         if self.default_page_size > self.max_page_size:
             raise ValueError("default_page_size cannot exceed max_page_size")
+        return self
+
+    @model_validator(mode="after")
+    def _check_anomaly_baseline(self) -> Settings:
+        if self.anomaly_min_baseline_buckets > self.anomaly_baseline_buckets:
+            raise ValueError("anomaly_min_baseline_buckets cannot exceed anomaly_baseline_buckets")
         return self
 
     @model_validator(mode="after")

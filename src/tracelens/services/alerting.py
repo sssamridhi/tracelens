@@ -47,6 +47,8 @@ from tracelens.schemas.alerts import (
     NotificationOut,
     TransitionOut,
 )
+from tracelens.schemas.anomalies import AnomalyMetric
+from tracelens.services.anomalies import AnomalyDetector
 from tracelens.services.metrics import error_rate_of
 
 log = logging.getLogger(__name__)
@@ -198,11 +200,14 @@ class AlertEvaluator:
         self._instances = AlertInstanceRepository(session)
         self._notifications = NotificationRepository(session)
         self._aggregates = MetricsRepository(session)
+        self._detector = AnomalyDetector(session, settings, metrics)
 
     # -- measurement --------------------------------------------------------
 
     def measure(self, rule: AlertRule, now: datetime) -> tuple[float | None, int]:
         """``(value, samples)`` for ``rule`` over its window ending at ``now``."""
+        if rule.metric == AlertMetric.anomaly_score.value:
+            return self._anomaly_score(rule, now)
         criteria = MetricsCriteria(
             start=now - timedelta(minutes=rule.window_minutes),
             end=now,
@@ -214,6 +219,24 @@ class AlertEvaluator:
         if rule.metric == AlertMetric.error_rate.value:
             return error_rate_of(agg.errors, agg.total), agg.total
         return agg.p95_ms, agg.latency_count
+
+    def _anomaly_score(self, rule: AlertRule, now: datetime) -> tuple[float | None, int]:
+        """Max score across both anomaly metrics for the rule's scope; None if unscorable."""
+        best: float | None = None
+        samples = 0
+        for metric in AnomalyMetric:
+            result = self._detector.baseline(
+                metric=metric,
+                now=now,
+                service=rule.service.name if rule.service is not None else None,
+                environment=rule.environment,
+                route=rule.route,
+            )
+            if metric is AnomalyMetric.error_rate:
+                samples = result.samples  # events in the bucket
+            if result.score is not None and (best is None or result.score > best):
+                best = result.score
+        return best, samples
 
     @staticmethod
     def breaching(rule: AlertRule, value: float | None, samples: int) -> bool:

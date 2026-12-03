@@ -43,6 +43,7 @@ class BucketRow:
     bucket_start: datetime
     total: int
     errors: int
+    latency_count: int
     avg_ms: float | None
     p50_ms: float | None
     p95_ms: float | None
@@ -109,6 +110,7 @@ class MetricsRepository:
             bucket,
             func.count(),
             func.count().filter(IS_ERROR),
+            func.count(Event.latency_ms),
             func.avg(Event.latency_ms),
             _percentile(0.5),
             _percentile(0.95),

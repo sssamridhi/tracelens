@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from tracelens.core.config import Settings
 from tracelens.core.exceptions import NotFoundError, UnprocessableError
 from tracelens.repositories.alerts import AlertInstanceRepository
+from tracelens.repositories.anomalies import AnomalyRepository
 from tracelens.repositories.events import EventRepository, EventSearch
 from tracelens.repositories.services import ServiceRepository
 from tracelens.schemas.incidents import (
@@ -20,6 +21,7 @@ from tracelens.schemas.incidents import (
     TimelineSummary,
 )
 from tracelens.services.alerting import to_alert_out, utcnow
+from tracelens.services.anomalies import to_anomaly_out
 from tracelens.services.metrics import resolve_window
 from tracelens.services.queries import to_event_out
 
@@ -29,6 +31,7 @@ class IncidentService:
         self._settings = settings
         self._services = ServiceRepository(session)
         self._alerts = AlertInstanceRepository(session)
+        self._anomalies = AnomalyRepository(session)
         self._events = EventRepository(session)
 
     def timeline(self, params: TimelineQueryParams) -> TimelineResponse:
@@ -75,6 +78,16 @@ class IncidentService:
                 )
                 resolved += 1
 
+        anomalies = self._anomalies.between(window.start, window.end, service_id=service_id)
+        for anomaly in anomalies:
+            items.append(
+                TimelineItem(
+                    at=anomaly.bucket_start,
+                    type=TimelineItemType.anomaly,
+                    anomaly=to_anomaly_out(anomaly),
+                )
+            )
+
         # Error events, newest first; fetch one extra to detect truncation.
         events = self._events.search(
             EventSearch(
@@ -105,7 +118,10 @@ class IncidentService:
             environment=params.environment,
             items=items,
             summary=TimelineSummary(
-                alerts_fired=fired, alerts_resolved=resolved, error_events=len(events)
+                alerts_fired=fired,
+                alerts_resolved=resolved,
+                error_events=len(events),
+                anomalies=len(anomalies),
             ),
             truncated=truncated,
         )

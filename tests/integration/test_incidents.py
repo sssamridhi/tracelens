@@ -99,7 +99,9 @@ def test_timeline_merges_alerts_and_error_events_newest_first(seeded: TestClient
         ("event", "db timeout"),
         ("event", "stg"),
     ]
-    assert body["summary"] == {"alerts_fired": 2, "alerts_resolved": 2, "error_events": 4}
+    assert body["summary"] == {
+        "alerts_fired": 2, "alerts_resolved": 2, "error_events": 4, "anomalies": 0
+    }  # fmt: skip
     assert body["truncated"] is False
     assert body["window"]["start"].startswith("2026-12-03T11:50:00")
     times = [item["at"] for item in body["items"]]

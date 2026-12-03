@@ -96,13 +96,31 @@ bucket alignment/gap filling and filter behaviour on a real PostgreSQL.
   would each evaluate and notify; run one replica or disable alerting on the
   others until that lands.
 
-## M6 — Anomaly detection 🔜
+## M6 — Anomaly detection ✅
 
-* Baseline per service/route from rolling windows (mean/stddev, EWMA);
-  flag latency and error-rate spikes as `anomalies` with a score.
-* Surface anomalies on the incident timeline and as an alert source.
+* `anomalies` table (migration `1b136791f400`) and `AnomalyDetector`: per
+  service and metric (`error_rate`, `p95_latency_ms`), the latest completed
+  bucket is scored as standard deviations above the mean of the preceding
+  non-empty buckets (one-sided, stddev floor, minimum samples and baseline
+  buckets); spikes ≥ threshold are recorded idempotently per bucket. Buckets,
+  baseline length, minimums and threshold are `TRACELENS_ANOMALY_*` settings.
+* Runs on the alerting tick (before rule evaluation) and on demand via
+  `POST /api/v1/anomalies/detect`; `GET /api/v1/anomalies` lists/filters;
+  `GET /api/v1/anomalies/baseline` exposes every scoring input for a scope.
+* Alert source: rules may use `metric: anomaly_score` (max of both metric
+  scores for the rule's scope), so anomalies flow into alerts and webhooks.
+* Incident timeline shows anomalies (`type: anomaly`, at the bucket start) and
+  counts them in the summary; Prometheus counters for detection passes and
+  anomalies by metric; dashboard panel.
+* Tests: pure scoring maths (floor, one-sidedness, noisy baselines, gaps,
+  every unscorable reason, latency sample counts); detection against a real
+  database (spikes found once, quiet/thin data ignored), list/filter/baseline
+  endpoints, anomaly-driven alert firing and resolving, timeline integration.
+* Not done: EWMA/seasonal baselines (the plan mentioned EWMA; mean/stddev over
+  a short window was enough for a transparent first version and is documented
+  as such).
 
-## M7 — Live streaming & retention ⬜
+## M7 — Live streaming & retention 🔜
 
 * WebSocket `/api/v1/events/stream` with the same filters as search; Redis
   pub/sub so multiple API replicas fan out.
