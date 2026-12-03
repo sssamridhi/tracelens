@@ -89,6 +89,26 @@ class Settings(BaseSettings):
         3.0, gt=0, description="Standard deviations above the baseline mean that count as a spike."
     )
 
+    # Live event stream (WebSocket)
+    redis_url: str | None = Field(
+        None,
+        description="redis://host:6379/0 — enables cross-replica fan-out of the live stream.",
+    )
+    stream_queue_size: int = Field(
+        1000, ge=10, le=100_000, description="Buffered events per subscriber before dropping."
+    )
+    stream_heartbeat_seconds: float = Field(30.0, gt=0, le=300)
+
+    # Retention
+    retention_enabled: bool = Field(True, description="Run the scheduled purge of old events.")
+    default_retention_days: int = Field(
+        0, ge=0, le=3650, description="Keep events this long when no policy matches; 0 = forever."
+    )
+    retention_purge_interval_minutes: int = Field(60, ge=1, le=1440)
+    retention_batch_size: int = Field(
+        10_000, ge=100, le=1_000_000, description="Rows deleted per statement during a purge."
+    )
+
     # OpenTelemetry tracing (off unless explicitly enabled)
     otel_enabled: bool = False
     otel_service_name: str | None = Field(

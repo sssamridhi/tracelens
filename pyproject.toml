@@ -22,6 +22,7 @@ dependencies = [
   "opentelemetry-instrumentation-fastapi>=0.51b0",
   "opentelemetry-instrumentation-sqlalchemy>=0.51b0",
   "httpx2>=2.0",  # webhook notifications (also Starlette's test client)
+  "redis>=5.0,<9.0",  # optional pub/sub fan-out for the live event stream
 ]
 
 [project.optional-dependencies]
@@ -32,6 +33,7 @@ dev = [
   "mypy>=1.10",
   "pyyaml>=6.0",  # validates the Prometheus/Grafana provisioning files in tests
   "types-pyyaml",
+  "fakeredis>=2.30",  # exercises the Redis broadcaster without a server
 ]
 # Optional: an embedded PostgreSQL for running integration tests without Docker.
 # Only used when TRACELENS_TEST_DATABASE_URL is not set. See tests/conftest.py.

@@ -6,14 +6,15 @@ computes reliability metrics (error rate, latency percentiles, time series),
 exports Prometheus metrics, ships a provisioned Grafana dashboard, can emit
 OpenTelemetry traces to Grafana Tempo, evaluates alert rules with webhook
 notifications and an incident timeline, and flags statistical anomalies in
-error rate and latency, with health probes, structured logs and a
-migration-managed schema. Live streaming, retention and hardening are on the
+error rate and latency, streams events live over WebSocket, and enforces
+retention policies, with health probes, structured logs and a
+migration-managed schema. Hardening and deployment are on the
 [roadmap](docs/milestones.md).
 
 **Status:** Milestones 1 (foundation & ingestion), 2 (reliability metrics),
 3 (Prometheus & Grafana), 4 (OpenTelemetry tracing), 5 (alert rules &
-incidents) and 6 (anomaly detection) are complete. Everything below exists and
-is covered by tests.
+incidents), 6 (anomaly detection) and 7 (live streaming & retention) are
+complete. Everything below exists and is covered by tests.
 
 ## What works today
 
@@ -25,6 +26,17 @@ is covered by tests.
 - Trace correlation on ingest: events may carry `trace_id`/`span_id` or a W3C
   `traceparent` header value, stored and searchable alongside `correlation_id`
 - Single event lookup: `GET /api/v1/events/{id}`
+- Live stream: WebSocket `/api/v1/events/stream` with the same filters as search.
+  Every accepted event is pushed to matching subscribers as it is stored; slow
+  clients lose the oldest buffered events and are told how many in the next
+  heartbeat. With `TRACELENS_REDIS_URL` set, events fan out across API replicas
+  through Redis pub/sub (the Compose stack does this)
+- Retention: `POST/GET/PATCH/DELETE /api/v1/retention-policies` keep events for N
+  days per scope (service + environment, service, environment, or global; the
+  most specific wins) and `TRACELENS_DEFAULT_RETENTION_DAYS` for the rest. The
+  scheduler purges in batches hourly; `POST /api/v1/retention/purge` runs it now
+  (`?dry_run=true` only counts). See [docs/retention.md](docs/retention.md),
+  including the partitioning evaluation
 - Reliability metrics computed in PostgreSQL, all filterable by `service`,
   `environment`, `route`, `from`, `to` (default window: the last hour):
   - `GET /api/v1/metrics/error-rate`: total, errors, error rate. An error is a
@@ -92,6 +104,7 @@ the development credentials from `.env`.
 | API | <http://localhost:8000> | `/docs`, `/health`, `/ready`, `/metrics` |
 | Prometheus | <http://localhost:9090> | scrapes the API every 15 s (`docker/prometheus/prometheus.yml`) |
 | Grafana | <http://localhost:3000> | login from `.env` (`admin`/`admin` by default); dashboard *TraceLens › TraceLens overview*; *Explore › Tempo* for traces |
+| Redis | `redis:6379` (internal) | fan-out for the live event stream across API replicas |
 | Tempo | <http://localhost:3200> | receives the API's OTLP traces on `tempo:4318` (`docker/tempo/tempo.yml`) |
 
 Send a few events (see below), then open the Grafana dashboard: the panels
@@ -146,6 +159,16 @@ curl -s -X POST localhost:8000/api/v1/alerts/evaluate      # evaluate now instea
 curl -s 'localhost:8000/api/v1/alerts?state=firing'
 curl -s 'localhost:8000/api/v1/incidents/timeline?service=checkout-api'
 
+# Watch events live (any WebSocket client; here with the `websockets` CLI):
+python -m websockets 'ws://localhost:8000/api/v1/events/stream?service=checkout-api&status_class=5xx'
+# {"type": "subscribed", "filters": {...}}  then  {"type": "event", "event": {...}}  and heartbeats
+
+# Keep checkout-api's production events for 30 days, everything else 7 days
+curl -s -X POST localhost:8000/api/v1/retention-policies -H 'content-type: application/json' \
+  -d '{"service": "checkout-api", "environment": "production", "days": 30}'
+curl -s -X POST localhost:8000/api/v1/retention-policies -H 'content-type: application/json' -d '{"days": 7}'
+curl -s -X POST 'localhost:8000/api/v1/retention/purge?dry_run=true'
+
 # What does the anomaly detector see for checkout-api right now?
 curl -s 'localhost:8000/api/v1/anomalies/baseline?service=checkout-api&metric=p95_latency_ms'
 # {"metric": "p95_latency_ms", "bucket_start": ..., "value": 812.4, "samples": 37, "baseline_buckets": 12,
@@ -185,6 +208,13 @@ All settings are environment variables prefixed with `TRACELENS_` (a local
 | `TRACELENS_ALERT_WEBHOOK_MAX_ATTEMPTS` | `3` | Delivery attempts before a notification is marked `failed` |
 | `TRACELENS_ALERT_WEBHOOK_BACKOFF_SECONDS` | `30` | Base retry delay; doubles each attempt (retries ride on evaluation ticks) |
 | `TRACELENS_MAX_TIMELINE_ITEMS` | `500` | Largest incident-timeline page |
+| `TRACELENS_REDIS_URL` | — | `redis://host:6379/0`; enables cross-replica fan-out of the live stream |
+| `TRACELENS_STREAM_QUEUE_SIZE` | `1000` | Buffered events per WebSocket subscriber before dropping |
+| `TRACELENS_STREAM_HEARTBEAT_SECONDS` | `30` | Idle interval between heartbeat messages |
+| `TRACELENS_RETENTION_ENABLED` | `true` | Run the scheduled purge |
+| `TRACELENS_DEFAULT_RETENTION_DAYS` | `0` | Retention when no policy matches; `0` keeps forever |
+| `TRACELENS_RETENTION_PURGE_INTERVAL_MINUTES` | `60` | How often the scheduler purges |
+| `TRACELENS_RETENTION_BATCH_SIZE` | `10000` | Rows per DELETE during a purge |
 | `TRACELENS_ANOMALY_DETECTION_ENABLED` | `true` | Run anomaly detection on each alerting tick |
 | `TRACELENS_ANOMALY_BUCKET_MINUTES` | `5` | Bucket size for scoring |
 | `TRACELENS_ANOMALY_BASELINE_BUCKETS` | `12` | Preceding buckets that form the baseline |
@@ -238,10 +268,9 @@ src/tracelens/   api/ (HTTP)  services/ (use-cases)  repositories/ (SQL)  db/ (m
 alembic/         migration environment and versions
 docker/          Prometheus config, Grafana provisioning and dashboards, Tempo config
 tests/           unit/ (no DB)  integration/ (PostgreSQL)  conftest.py
-docs/            architecture.md  milestones.md
+docs/            architecture.md  milestones.md  retention.md
 ```
 
 ## Roadmap
 
-See [docs/milestones.md](docs/milestones.md): live streaming & retention →
-hardening & deployment.
+See [docs/milestones.md](docs/milestones.md): hardening & deployment.

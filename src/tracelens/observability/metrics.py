@@ -179,6 +179,35 @@ class Metrics:
         for anomaly_metric in ("error_rate", "p95_latency_ms"):
             self.anomalies_detected.labels(metric=anomaly_metric)
 
+        self.stream_subscribers = Gauge(
+            "tracelens_stream_subscribers",
+            "Open WebSocket subscriptions to the live event stream",
+            registry=reg,
+        )
+        self.stream_published = Counter(
+            "tracelens_stream_events_published",
+            "Events handed to the live stream after ingestion",
+            registry=reg,
+        )
+        self.stream_dropped = Counter(
+            "tracelens_stream_events_dropped",
+            "Events dropped because a subscriber's queue was full",
+            registry=reg,
+        )
+        self.retention_purges = Counter(
+            "tracelens_retention_purges",
+            "Retention purge runs by outcome",
+            ["outcome"],
+            registry=reg,
+        )
+        for purge_outcome in ("ok", "error"):
+            self.retention_purges.labels(outcome=purge_outcome)
+        self.retention_deleted = Counter(
+            "tracelens_retention_events_deleted",
+            "Events deleted by retention purges",
+            registry=reg,
+        )
+
     def attach_engine(self, engine: Engine) -> None:
         self.registry.register(DbPoolCollector(engine))
 
@@ -226,6 +255,17 @@ class Metrics:
 
     def record_anomaly(self, metric: str) -> None:
         self.anomalies_detected.labels(metric=metric).inc()
+
+    def record_stream_published(self, count: int) -> None:
+        self.stream_published.inc(count)
+
+    def record_stream_dropped(self, count: int) -> None:
+        self.stream_dropped.inc(count)
+
+    def record_purge(self, outcome: str, *, deleted: int = 0) -> None:
+        self.retention_purges.labels(outcome=outcome).inc()
+        if deleted:
+            self.retention_deleted.inc(deleted)
 
     def render(self) -> bytes:
         return generate_latest(self.registry)

@@ -1,4 +1,4 @@
-# Local development stack: PostgreSQL + the TraceLens API + Prometheus + Grafana + Tempo (traces).
+# Local development stack: PostgreSQL + TraceLens API + Redis (live stream fan-out) + Prometheus + Grafana + Tempo.
 # Credentials below are development defaults; override them in a .env file.
 services:
   db:
@@ -24,10 +24,13 @@ services:
         condition: service_healthy
       tempo:
         condition: service_started
+      redis:
+        condition: service_healthy
     environment:
       TRACELENS_ENV: development
       TRACELENS_LOG_FORMAT: json
       TRACELENS_LOG_LEVEL: ${TRACELENS_LOG_LEVEL:-INFO}
+      TRACELENS_REDIS_URL: redis://redis:6379/0
       TRACELENS_OTEL_ENABLED: "true"
       TRACELENS_OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318/v1/traces
       TRACELENS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tracelens}:${POSTGRES_PASSWORD:-tracelens}@db:5432/${POSTGRES_DB:-tracelens}
@@ -49,6 +52,15 @@ services:
       - --storage.tsdb.retention.time=7d
     ports:
       - "9090:9090"
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]  # pub/sub only, no persistence
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   tempo:
     image: grafana/tempo:2.10.10

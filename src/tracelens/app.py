@@ -21,7 +21,8 @@ from tracelens.db.session import build_engine, build_session_factory
 from tracelens.observability.metrics import Metrics
 from tracelens.observability.routes import RouteTemplates
 from tracelens.observability.tracing import configure_tracing
-from tracelens.services.scheduler import AlertScheduler
+from tracelens.services.scheduler import BackgroundScheduler
+from tracelens.streaming.broadcaster import Broadcaster, InProcessBroadcaster, RedisBroadcaster
 
 log = logging.getLogger(__name__)
 
@@ -34,9 +35,24 @@ them through a searchable API.
 * **metrics** - error rate, latency percentiles, time series and per-service summaries
 * **alerts** - threshold rules on those metrics, evaluated in the background, with webhook
   notifications and an incident timeline
+* **anomalies** - statistical spikes in error rate / latency per service
+* **stream** - live WebSocket feed of ingested events (`/api/v1/events/stream`)
+* **retention** - per-scope retention policies and a scheduled purge
 * **health** - liveness (`/health`) and readiness (`/ready`) probes
 * **observability** - Prometheus exposition at `/metrics`; OpenTelemetry traces (opt-in)
 """
+
+
+def build_broadcaster(settings: Settings, metrics: Metrics) -> Broadcaster:
+    if settings.redis_url:
+        return RedisBroadcaster(
+            settings.redis_url,
+            queue_size=settings.stream_queue_size,
+            on_dropped=metrics.record_stream_dropped,
+        )
+    return InProcessBroadcaster(
+        queue_size=settings.stream_queue_size, on_dropped=metrics.record_stream_dropped
+    )
 
 
 def create_app(
@@ -44,12 +60,14 @@ def create_app(
     *,
     span_exporter: SpanExporter | None = None,
     webhook_transport: httpx2.BaseTransport | None = None,
+    broadcaster: Broadcaster | None = None,
 ) -> FastAPI:
     """Build the application.
 
-    ``span_exporter`` overrides the exporter chosen from settings and
-    ``webhook_transport`` replaces the HTTP transport used for alert webhooks;
-    both exist so tests can capture output in memory.
+    ``span_exporter`` overrides the exporter chosen from settings,
+    ``webhook_transport`` replaces the HTTP transport used for alert webhooks and
+    ``broadcaster`` replaces the live-stream fan-out; they exist so tests can
+    capture output in memory.
     """
     settings = settings or get_settings()
     configure_logging(settings)
@@ -58,6 +76,7 @@ def create_app(
     session_factory = build_session_factory(engine)
     metrics = Metrics(version=__version__)
     metrics.attach_engine(engine)
+    broadcaster = broadcaster or build_broadcaster(settings, metrics)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -65,10 +84,11 @@ def create_app(
             "application starting",
             extra={"version": __version__, "env": settings.env.value},
         )
-        if settings.alerting_enabled:
-            app.state.scheduler.start()
+        await broadcaster.start()
+        app.state.scheduler.start()
         yield
         await app.state.scheduler.stop()
+        await broadcaster.stop()
         if app.state.tracing is not None:
             app.state.tracing.shutdown()
         engine.dispose()
@@ -85,7 +105,8 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.metrics = metrics
     app.state.webhook_transport = webhook_transport
-    app.state.scheduler = AlertScheduler(
+    app.state.broadcaster = broadcaster
+    app.state.scheduler = BackgroundScheduler(
         session_factory, settings, metrics, transport=webhook_transport
     )
 

@@ -120,14 +120,33 @@ bucket alignment/gap filling and filter behaviour on a real PostgreSQL.
   a short window was enough for a transparent first version and is documented
   as such).
 
-## M7 — Live streaming & retention 🔜
+## M7 — Live streaming & retention ✅
 
-* WebSocket `/api/v1/events/stream` with the same filters as search; Redis
-  pub/sub so multiple API replicas fan out.
-* Retention policies per service/environment; scheduled purge; evaluate
-  time-based partitioning of `events`.
+* WebSocket `/api/v1/events/stream` with the search filters; accepted events
+  are pushed after commit with their stored ids; `subscribed` / `event` /
+  `heartbeat` messages; bounded per-client queue with drop-oldest and a
+  dropped count; invalid filters close with 1008.
+* `InProcessBroadcaster` (default) and `RedisBroadcaster` (Redis pub/sub,
+  `TRACELENS_REDIS_URL`) behind one interface; Redis added to Compose and
+  enabled for the API there. The Redis path is tested with `fakeredis`.
+* `retention_policies` (migration `d99032b5b5c4`) with CRUD API; most-specific
+  scope wins; `TRACELENS_DEFAULT_RETENTION_DAYS` for everything else (0 = keep).
+  `RetentionPurger` deletes oldest-first in batches with a commit per batch;
+  runs hourly from the scheduler (now `BackgroundScheduler`, each job switched
+  by its own setting) and on demand via `POST /api/v1/retention/purge`
+  (`dry_run` to preview counts per scope).
+* Partitioning of `events` evaluated and deliberately deferred; the trade-offs
+  and the recommended shape when needed are in `docs/retention.md`.
+* Prometheus: stream subscribers/published/dropped, purge runs and rows deleted.
+* Tests: filter matching; in-process fan-out and drop-oldest; Redis round trip
+  via fakeredis; WebSocket subscribe/filter/reject/heartbeat-with-drops;
+  ingest → subscribers end to end; policy CRUD/validation; most-specific-wins
+  purge with preview and idempotency; default retention; batching; endpoint
+  and metrics.
+* Not done: the Redis path has not been run against a real Redis server here
+  (Docker unavailable); CI builds the Compose file but does not start it.
 
-## M8 — Hardening & deployment ⬜
+## M8 — Hardening & deployment 🔜
 
 * Per-service API keys for ingestion, rate limiting, request size limits.
 * Production Compose/ECS task definitions, RDS parameters, backups, runbook.

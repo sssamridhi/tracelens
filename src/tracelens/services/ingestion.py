@@ -14,15 +14,24 @@ from tracelens.observability.metrics import IngestOutcome, Metrics
 from tracelens.repositories.events import EventRepository
 from tracelens.repositories.services import ServiceRepository
 from tracelens.schemas.events import EventBatchIn
+from tracelens.services.queries import to_event_out
+from tracelens.streaming.broadcaster import Broadcaster
 
 log = logging.getLogger(__name__)
 
 
 class IngestionService:
-    def __init__(self, session: Session, settings: Settings, metrics: Metrics) -> None:
+    def __init__(
+        self,
+        session: Session,
+        settings: Settings,
+        metrics: Metrics,
+        broadcaster: Broadcaster | None = None,
+    ) -> None:
         self._session = session
         self._settings = settings
         self._metrics = metrics
+        self._broadcaster = broadcaster
         self._services = ServiceRepository(session)
         self._events = EventRepository(session)
 
@@ -68,6 +77,11 @@ class IngestionService:
         ]
         self._events.add_all(rows)
         self._session.commit()
+
+        if self._broadcaster is not None:
+            # Rows carry their joined service; dump once, in the shape the stream sends.
+            self._broadcaster.publish([to_event_out(row).model_dump(mode="json") for row in rows])
+            self._metrics.record_stream_published(len(rows))
 
         self._metrics.record_batch(IngestOutcome.accepted)
         for event in batch.events:

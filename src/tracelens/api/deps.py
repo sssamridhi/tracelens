@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from tracelens.core.config import Settings
 from tracelens.observability.metrics import Metrics
+from tracelens.streaming.broadcaster import Broadcaster
 
 
 def get_settings_dep(request: Request) -> Settings:
@@ -31,6 +32,12 @@ def get_metrics(request: Request) -> Metrics:
     return metrics
 
 
+def get_broadcaster(request: Request) -> Broadcaster:
+    broadcaster: Broadcaster = request.app.state.broadcaster
+    return broadcaster
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings_dep)]
 DbDep = Annotated[Session, Depends(get_db)]
 MetricsDep = Annotated[Metrics, Depends(get_metrics)]
+BroadcasterDep = Annotated[Broadcaster, Depends(get_broadcaster)]

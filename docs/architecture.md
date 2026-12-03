@@ -126,6 +126,23 @@ ticks inside one bucket period are idempotent. Alert rules with
 environment, route) and take the higher of the two metric scores, so an
 anomaly can fire an alert and a webhook like any threshold rule.
 
+**Live stream** — after an ingest batch commits, `IngestionService` hands the
+stored rows (as `EventOut` JSON) to the app's broadcaster. `InProcessBroadcaster`
+fans out to asyncio queues, one per WebSocket subscription, via
+`call_soon_threadsafe` (ingestion runs in the thread pool). With
+`TRACELENS_REDIS_URL`, `RedisBroadcaster` publishes each batch to a Redis
+channel and one listener task per replica feeds the local fan-out, so every
+replica's subscribers see every event. `/api/v1/events/stream` validates the
+query-string filters (`StreamFilter`, same fields as search), sends
+`subscribed`, then `event` messages that match and a `heartbeat` on idle; a
+full queue drops the oldest event and the next heartbeat reports the count.
+
+**Retention** — `RetentionPurger` (scheduler, hourly; or
+`POST /retention/purge`) plans one scope per policy from most to least
+specific, excluding combinations governed by narrower policies, and deletes
+oldest-first in batches with a commit per batch. Details and the partitioning
+evaluation are in [retention.md](retention.md).
+
 ## Key decisions
 
 | Decision | Choice | Why |
@@ -149,6 +166,8 @@ anomaly can fire an alert and a webhook like any threshold rule.
 | Alert evaluation | In-process asyncio loop, sync work in a worker thread, deterministic `evaluate(now)` | One deployable unit for this scale; the evaluator is a pure function of the clock so tests drive it with fixed times. Multiple API replicas would each evaluate (duplicate webhooks); a separate worker is the next step when that matters. |
 | Notification delivery | Database outbox with per-row backoff schedule, no in-process sleeping | Retries survive crashes, are visible via the API, and never block an evaluation pass. |
 | Anomaly model | Mean/stddev z-score of the latest completed bucket vs. the preceding N non-empty buckets, one-sided, with a stddev floor and minimum sample/bucket counts | Transparent and explainable (`GET /anomalies/baseline` shows every input); a flat baseline cannot produce infinite scores; idle periods are gaps, not zeros. Seasonality-aware baselines are a later refinement. |
+| Stream fan-out | In-process queues by default; Redis pub/sub when configured; bounded per-subscriber queue, drop-oldest | No broker needed for one replica; horizontal scale is a config change; a slow client can never stall ingestion. |
+| Retention | Policies by scope with most-specific-wins, batched deletes, no partitioning yet | Keeps `GET /events/{id}` and all indexes unchanged; partitioning is specified in retention.md for when purge volume demands it. |
 | Trace context on events | `trace_id`/`span_id` columns; `traceparent` accepted on ingest and parsed, never stored verbatim | Producers can forward their W3C header unchanged; TraceLens stores the canonical ids and indexes `trace_id` for Tempo → events lookups. |
 
 ## Database schema
@@ -253,6 +272,16 @@ indexes
 
 `alert_rules.metric` additionally allows `anomaly_score` since M6.
 
+```
+retention_policies (M7)
+  id              uuid          PK
+  service_id      uuid          NULL FK → services.id ON DELETE CASCADE
+  environment     varchar(50)   NULL
+  scope_key       varchar(200)  UNIQUE NOT NULL   "service=<name|*>|environment=<env|*>"
+  days            integer       NOT NULL CHECK 1..3650
+  created_at, updated_at timestamptz NOT NULL
+```
+
 Constraint and index names follow the convention in `db/base.py` so Alembic
 can always generate reversible migrations. Retention/partitioning of `events`
 is deferred to the retention milestone.
@@ -283,12 +312,17 @@ dashboards become hot.
 | `tracelens_alert_notifications_total` | counter | `outcome` | webhook attempts: `delivered`, `retry`, `failed` |
 | `tracelens_anomaly_detections_total` | counter | `outcome` | detection passes: `ok`, `error` |
 | `tracelens_anomalies_detected_total` | counter | `metric` | anomalies recorded, by metric |
+| `tracelens_stream_subscribers` | gauge | | open WebSocket subscriptions |
+| `tracelens_stream_events_published_total` | counter | | events handed to the stream after ingestion |
+| `tracelens_stream_events_dropped_total` | counter | | events dropped for slow subscribers |
+| `tracelens_retention_purges_total` | counter | `outcome` | purge runs: `ok`, `error` |
+| `tracelens_retention_events_deleted_total` | counter | | events deleted by purges |
 
 Prometheus scrapes `api:8000/metrics` every 15 s (`docker/prometheus/prometheus.yml`).
 Grafana is provisioned with that datasource and the `TraceLens overview`
 dashboard (`docker/grafana/`).
 
-## API surface (Milestones 1-6)
+## API surface (Milestones 1-7)
 
 | Method | Path | Purpose | Success |
 |---|---|---|---|
@@ -301,6 +335,7 @@ dashboard (`docker/grafana/`).
 | POST | `/api/v1/events` | Ingest 1..N events atomically | 201 |
 | GET | `/api/v1/events` | Search with filters + cursor pagination | 200 |
 | GET | `/api/v1/events/{id}` | Get one event | 200 / 404 |
+| WS | `/api/v1/events/stream` | Live feed of accepted events matching the filters | 1008 on bad filters |
 | GET | `/api/v1/metrics/error-rate` | total, errors, error_rate for a window | 200 / 404 |
 | GET | `/api/v1/metrics/latency` | count, avg/min/max, p50/p95/p99 | 200 / 404 |
 | GET | `/api/v1/metrics/timeseries` | both metrics per bucket (`1m`,`5m`,`15m`,`1h`,`1d`) | 200 / 404 / 422 |
@@ -318,6 +353,12 @@ dashboard (`docker/grafana/`).
 | GET | `/api/v1/anomalies/{id}` | One anomaly | 200 / 404 |
 | GET | `/api/v1/anomalies/baseline` | Live score of the latest completed bucket for a scope | 200 / 404 |
 | POST | `/api/v1/anomalies/detect` | Run detection for every service now | 200 |
+| POST | `/api/v1/retention-policies` | Create a retention policy for a scope | 201 / 409 / 422 |
+| GET | `/api/v1/retention-policies` | List policies and the default | 200 |
+| GET | `/api/v1/retention-policies/{id}` | One policy | 200 / 404 |
+| PATCH | `/api/v1/retention-policies/{id}` | Change `days` | 200 / 404 |
+| DELETE | `/api/v1/retention-policies/{id}` | Delete a policy | 204 / 404 |
+| POST | `/api/v1/retention/purge` | Purge now (`?dry_run=true` counts only) | 200 |
 
 Filters on `GET /api/v1/events`: `service`, `environment`, `level`,
 `status_code`, `status_class` (`1xx`..`5xx`), `route`, `method`,
@@ -345,14 +386,16 @@ Interactive docs at `/docs`.
 src/tracelens/
   app.py            create_app() factory        main.py   ASGI entry point
   core/             config.py  logging.py  exceptions.py
-  api/              deps.py  errors.py  middleware.py  health.py  prometheus.py
-                    v1/{router,services,events,metrics,alert_rules,alerts,incidents,anomalies}.py
+  api/              deps.py  errors.py  middleware.py  health.py  prometheus.py  stream.py (WebSocket pump)
+                    v1/{router,services,events,metrics,alert_rules,alerts,incidents,anomalies,retention}.py
+  streaming/        broadcaster.py (in-process + Redis fan-out)
   observability/    metrics.py (registry, collectors)  routes.py (route templates)  tracing.py
-  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  alerts.py  incidents.py  anomalies.py  health.py
+  schemas/          common.py  pagination.py  services.py  events.py  metrics.py  alerts.py  incidents.py  anomalies.py
+                    streaming.py  retention.py  health.py
   services/         registry.py  ingestion.py  queries.py  metrics.py  alerting.py  notifications.py  incidents.py
-                    anomalies.py  scheduler.py
-  repositories/     services.py  events.py  metrics.py  alerts.py  anomalies.py
-  db/               base.py  session.py  models/{service,event,alert,anomaly}.py
+                    anomalies.py  retention.py  scheduler.py
+  repositories/     services.py  events.py  metrics.py  alerts.py  anomalies.py  retention.py
+  db/               base.py  session.py  models/{service,event,alert,anomaly,retention}.py
 alembic/            env.py + versions/          tests/   unit/  integration/  conftest.py
 docker/             prometheus/prometheus.yml  grafana/provisioning/  grafana/dashboards/  tempo/tempo.yml
 docker-compose.yml  Dockerfile  .github/workflows/ci.yml  Makefile  docs/

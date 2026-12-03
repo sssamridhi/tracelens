@@ -60,8 +60,9 @@ COMMON_SETTINGS: dict[str, Any] = {
     "max_page_size": 100,
     "default_metrics_window_minutes": 60,
     "max_timeseries_points": 100,
-    # The scheduler is exercised explicitly; tests drive evaluation by hand.
+    # The scheduler is exercised explicitly; tests drive evaluation and purges by hand.
     "alerting_enabled": False,
+    "retention_enabled": False,
     "alert_webhook_max_attempts": 3,
     "alert_webhook_backoff_seconds": 60,
     "max_timeline_items": 50,
@@ -203,7 +204,8 @@ def clean_tables(app: FastAPI) -> Iterator[None]:
             # DELETE in dependency order: far cheaper than TRUNCATE for tiny tables
             # (TRUNCATE rewrites relation files, which is slow on Windows).
             tables = (
-                "notifications", "alert_instances", "alert_rules", "anomalies", "events", "services"
+                "notifications", "alert_instances", "alert_rules", "anomalies",
+                "retention_policies", "events", "services",
             )  # fmt: skip
             for table in tables:
                 conn.execute(text(f"DELETE FROM {table}"))
