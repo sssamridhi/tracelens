@@ -107,13 +107,32 @@ def test_rds_parameters_are_well_formed() -> None:
         assert f"`{name}`" in readme, f"{name} undocumented"
 
 
-@pytest.mark.parametrize("script", ["backup.sh", "restore.sh"])
+def working_bash() -> str | None:
+    """A bash that actually runs. On Windows the ``bash`` on PATH may be the WSL stub."""
+    candidates = [
+        shutil.which("bash"),
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).exists():
+            continue
+        try:
+            probe = subprocess.run([candidate, "-c", "true"], capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            return candidate
+    return None
+
+
+@pytest.mark.parametrize("script", ["backup.sh", "restore.sh", "setup.sh"])
 def test_shell_scripts_parse_and_fail_fast(script: str) -> None:
-    path = DEPLOY / "scripts" / script
+    path = (ROOT / "scripts" if script == "setup.sh" else DEPLOY / "scripts") / script
     text = path.read_text(encoding="utf-8")
     assert text.startswith("#!/usr/bin/env bash")
     assert "set -euo pipefail" in text
-    bash = shutil.which("bash")
+    bash = working_bash()
     if bash is None:
-        pytest.skip("bash not available")
+        pytest.skip("no working bash available")
     subprocess.run([bash, "-n", str(path)], check=True)

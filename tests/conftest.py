@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 from alembic import command
 from alembic.config import Config
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -42,8 +42,11 @@ from tracelens.core.config import Environment, LogFormat, Settings
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DB_NAME = "tracelens_test"
 
-# Let TRACELENS_TEST_DATABASE_URL come from a local .env as well as the environment.
-load_dotenv(ROOT / ".env", override=False)
+# Let TRACELENS_TEST_DATABASE_URL come from a local .env as well as the environment. Only that
+# one key is read: loading the whole file would leak a developer's runtime settings into tests.
+_TEST_DATABASE_URL = os.environ.get("TRACELENS_TEST_DATABASE_URL") or dotenv_values(
+    ROOT / ".env"
+).get("TRACELENS_TEST_DATABASE_URL")
 
 # Port 1 never hosts PostgreSQL; connect_timeout keeps readiness checks fast.
 UNREACHABLE_DATABASE_URL = (
@@ -152,9 +155,8 @@ def _ensure_database(url: str) -> None:
 
 @pytest.fixture(scope="session")
 def database_url() -> Iterator[str]:
-    configured = os.environ.get("TRACELENS_TEST_DATABASE_URL")
-    if configured:
-        url = _with_psycopg(configured)
+    if _TEST_DATABASE_URL:
+        url = _with_psycopg(_TEST_DATABASE_URL)
         _ensure_database(url)
         yield url
         return
